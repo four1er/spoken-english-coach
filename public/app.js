@@ -26,20 +26,19 @@ if (!storedVoice) {
 const state = {
   dialogues: [], tedCatalog: [], filter: "All",
   dialogue: null, sentenceIdx: 0, playing: false, paused: false,
-  rate: 1.0, gap: true, highlight: true, voice: storedVoice,
-  // auto-record-v1: record during the shadowing gap, auto-submit correction.
-  autoRecord: localStorage.getItem("autoRecord") !== "0",
-  micPrimed: false, micDenied: false, recSession: null, offlineTarget: null,
-  // ai-gate-v1: with auto correction on, playback waits for the AI verdict;
-  // overall >= PASS_SCORE advances, otherwise replay + re-shadow.
-  gate: null,
+  rate: 1.0, highlight: true, voice: storedVoice,
+  micPrimed: false, micDenied: false, recSession: null,
+  // one-button-v1: single 朗读并纠正 button state machine.
+  // idle -> reading -> recording -> judging -> idle(pass, next sentence)
+  //                                        -> failed / error (retry)
+  phase: "idle", recTimerId: null,
   progress: {}, vocab: [], geminiConfigured: false,
   audio: null, rafId: null, gapTimer: null, estDuration: 0,
   audioSegment: null, audioBoundaries: null, browserSpeech: null, segmentCache: new WeakMap(),
   recording: null, recBlob: null, recUrl: null, problemWords: new Set(), selectedWord: "",
   staticMode: Boolean(window.__STATIC_MODE__),
   geminiKey: localStorage.getItem("geminiKey") || "",
-  geminiModel: localStorage.getItem("geminiModel") || "gemini-flash-latest",
+  geminiModel: localStorage.getItem("geminiModel") || "",
   geminiTtsModel: storedTtsModel || DEFAULT_TTS_MODEL,
   ttsCache: new Map(), ttsPrefetching: new Set(), ttsModelFailures: {}, playToken: 0
 };
@@ -51,6 +50,14 @@ const norm = w => w.toLowerCase().replace(/[^a-z']/g, "");
 
 const PASS_SCORE = 80;
 const EVAL_TIMEOUT_MS = 30000;
+const MAX_RECORD_SEC = 15;
+// Correction model fallback chain (multimodal). A custom model from
+// settings is tried first; model-unavailable errors fall through.
+const EVAL_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"];
+function evalModelChain() {
+  const custom = (state.geminiModel || "").trim();
+  return [...new Set([custom && !EVAL_MODELS.includes(custom) ? custom : "", ...EVAL_MODELS].filter(Boolean))];
+}
 async function api(path, opts) {
   if (state.staticMode) return { ok: false, status: 0, data: {} };
   const r = opts && opts.timeoutMs
@@ -105,7 +112,7 @@ function renderList() {
     const btn = document.createElement("button");
     btn.className = "dialogue-item" + (state.dialogue && d.id === state.dialogue.id ? " active" : "");
     btn.innerHTML = `<span class="badge">D${i + 1}</span><span class="t">[${d.level}] ${escapeHtml(d.title)}</span><span class="meta">${d.source === "ted-import" ? "TED · 本地" : escapeHtml(d.topic || "")} · ${done}/${d.sentences.length}</span>`;
-    btn.onclick = () => { selectDialogue(d, true); list.classList.add("hidden"); };
+    btn.onclick = () => { selectDialogue(d, false); list.classList.add("hidden"); };
     list.appendChild(btn);
   });
 }
@@ -122,7 +129,7 @@ function selectDialogue(d, autoplay) {
     attr.classList.remove("hidden");
   } else attr.classList.add("hidden");
   renderSentence(); renderList();
-  if (autoplay) playCurrent();
+  if (autoplay) startFlow();
 }
 
 function renderSentence() {
@@ -139,13 +146,7 @@ function renderSentence() {
   });
   $("sentenceZh").textContent = s.zh || "";
   $("sentenceMeta").textContent = `第 ${state.sentenceIdx + 1} / ${state.dialogue.sentences.length} 句`;
-  $("btnPrev").disabled = state.sentenceIdx === 0;
-  $("btnNext").disabled = state.sentenceIdx >= state.dialogue.sentences.length - 1;
-  $("progressBar").value = 0;
-  $("progressText").textContent = "进度: 00:00";
-  const est = window.SpokenTiming.estimateDuration(s.en, state.rate);
-  state.estDuration = est;
-  $("durationText").textContent = "时长: " + fmt(est);
+  state.estDuration = window.SpokenTiming.estimateDuration(s.en, state.rate);
   // Feedback stays visible across sentences: it is labeled with the
   // sentence it belongs to (auto correction returns asynchronously).
   prog().sentenceIdx = state.sentenceIdx; saveProgressSoon();
@@ -156,24 +157,38 @@ function highlightWord(i) {
 function clearHighlight() { document.querySelectorAll(".sentence-en .w").forEach(el => el.classList.remove("hl")); }
 
 function setPlayingUI(mode) { // playing | paused | idle
-  $("btnPlay").textContent = mode === "playing" ? "⏸" : "▶";
   $("stateText").textContent = mode === "playing" ? "正在播放" : mode === "paused" ? "已暂停" : "选择对话";
   $("stateDot").className = "dot" + (mode === "playing" ? " playing" : mode === "paused" ? " paused" : "");
   $("eq").classList.toggle("playing", mode === "playing");
 }
+function setPhase(phase, statusText) {
+  state.phase = phase;
+  const btn = $("btnMain");
+  const labels = {
+    idle: "朗读并纠正", reading: "朗读中…",
+    recording: "跟读录音中（读完点我结束）", judging: "AI 判断中…",
+    failed: "再读一次", error: "重试"
+  };
+  btn.textContent = labels[phase] || labels.idle;
+  btn.disabled = phase === "reading" || phase === "judging";
+  btn.classList.toggle("recording", phase === "recording");
+  if (statusText !== undefined) {
+    const cd = $("countdown");
+    cd.textContent = statusText || "";
+    cd.classList.toggle("hidden", !statusText);
+  }
+}
 
 function stopPlayback() {
-  cancelGate();
-  cancelAutoRecording();
+  cancelRecording();
   state.playToken += 1;
   state.playing = false; state.paused = false;
   stopHighlightLoop(); clearTimeout(state.gapTimer);
   state.audioSegment = null; state.audioBoundaries = null; state.browserSpeech = null;
   if (state.audio) { state.audio.pause(); state.audio = null; }
   if ("speechSynthesis" in window) speechSynthesis.cancel();
-  $("countdown").classList.add("hidden");
-  hideGateActions();
   clearHighlight(); setPlayingUI("idle");
+  setPhase("idle", "");
 }
 
 // --- highlight sync (highlight-sync-v4: + pause anchoring) ---
@@ -189,11 +204,7 @@ function stopHighlightLoop() {
   if (state.rafId !== null) cancelAnimationFrame(state.rafId);
   state.rafId = null;
 }
-function setProgressUI(ratio, elapsedSec, durationSec) {
-  $("progressBar").value = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
-  $("progressText").textContent = "进度: " + fmt(Math.max(0, elapsedSec));
-  $("durationText").textContent = "时长: " + fmt(Math.max(0, durationSec));
-}
+function setProgressUI() { /* progress bar removed in one-button UI */ }
 function highlightAtRatio(boundaries, ratio) {
   highlightWord(Timing.wordIndexAtRatio(boundaries, ratio));
 }
@@ -253,7 +264,7 @@ async function geminiDirect(model, payload, opts) {
   try {
     r = await fetchWithTimeout(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": state.geminiKey },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": (opts && opts.key) || state.geminiKey },
       body: JSON.stringify(payload)
     }, timeoutMs, opts && opts.signal);
   } catch (e) {
@@ -261,8 +272,22 @@ async function geminiDirect(model, payload, opts) {
     throw e;
   }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`Gemini HTTP ${r.status}（模型 ${model}）：${(data && data.error && data.error.message) || "请求失败"}`);
+  if (!r.ok) {
+    const err = new Error((data && data.error && data.error.message) || "请求失败");
+    err.status = r.status; err.model = model;
+    throw err;
+  }
   return data;
+}
+function classifyGeminiError(e) {
+  const st = e && e.status;
+  if (st === 401 || st === 403) return "key";
+  if (st === 429) return "quota";
+  if (st === 400 || st === 404) return "model";
+  return "other";
+}
+function formatAttempts(attempts) {
+  return attempts.map(a => `${a.model} → ${a.status ? "HTTP " + a.status : "网络/超时"}：${String(a.message || "").slice(0, 160)}`).join("；");
 }
 function pcmToWavBlob(pcmBytes, sampleRate) {
   const buffer = new ArrayBuffer(44 + pcmBytes.length);
@@ -406,33 +431,88 @@ async function geminiEvaluateDirect(target, audioBase64, mimeType, signal) {
     '"tips":["concrete correction tip in Chinese"],"drill":"one short retry drill in Chinese"}',
     "Be specific about sounds (th, r/l, vowels, final consonants, word stress, linking). If the recording is silent or unintelligible, scores should be near 0 and say so in tips."
   ].join("\n");
-  // Documented REST shape is camelCase inlineData/mimeType.
-  const data = await geminiDirect(state.geminiModel, {
-    contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType, data: audioBase64 } }] }],
-    generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
-  }, { timeoutMs: EVAL_TIMEOUT_MS, signal });
-  const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
-  let parsed;
-  try { parsed = JSON.parse(text); }
-  catch {
-    const raw = (text || JSON.stringify(data)).slice(0, 300);
-    throw new Error(`模型返回不是 JSON（模型 ${state.geminiModel}）：${raw}`);
+  const attempts = [];
+  for (const model of evalModelChain()) {
+    // First with responseMimeType JSON mode; on 400 retry same model
+    // without it (some models reject the field) and parse loosely.
+    for (const jsonMode of [true, false]) {
+      try {
+        const generationConfig = { temperature: 0.2 };
+        if (jsonMode) generationConfig.responseMimeType = "application/json";
+        const data = await geminiDirect(model, {
+          contents: [{ role: "user", parts: [{ text: prompt }, { inlineData: { mimeType, data: audioBase64 } }] }],
+          generationConfig
+        }, { timeoutMs: EVAL_TIMEOUT_MS, signal });
+        const text = (data?.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("");
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch {
+          const a = text.indexOf("{"), b = text.lastIndexOf("}");
+          if (a >= 0 && b > a) { try { parsed = JSON.parse(text.slice(a, b + 1)); } catch { /* fallthrough */ } }
+        }
+        if (!parsed) throw new Error(`模型返回不是 JSON：${(text || JSON.stringify(data)).slice(0, 300)}`);
+        return {
+          source: "gemini", model,
+          transcript: String(parsed.transcript || ""),
+          overall: clampScore(parsed.overall), accuracy: clampScore(parsed.accuracy),
+          fluency: clampScore(parsed.fluency), completeness: clampScore(parsed.completeness),
+          issues: Array.isArray(parsed.issues) ? parsed.issues.slice(0, 12) : [],
+          tips: Array.isArray(parsed.tips) ? parsed.tips.slice(0, 6) : [],
+          drill: String(parsed.drill || "")
+        };
+      } catch (e) {
+        if (signal && signal.aborted) throw e;
+        const kind = classifyGeminiError(e);
+        attempts.push({ model, status: e.status || 0, message: e.message || String(e) });
+        if (kind === "key") throw new Error(`Gemini key 无效或无权限（HTTP ${e.status}）：${e.message}。请在设置里换一把新生成的 key，并点「测试连接」确认。尝试记录：${formatAttempts(attempts)}`);
+        if (kind === "quota") throw new Error(`Gemini 配额不足/限流（HTTP 429）：${e.message}。稍后再试或检查 Google AI Studio 配额。尝试记录：${formatAttempts(attempts)}`);
+        if (kind === "model" && jsonMode && e.status === 400) continue; // retry without responseMimeType
+        break; // next model
+      }
+    }
   }
-  return {
-    source: "gemini", transcript: String(parsed.transcript || ""),
-    overall: clampScore(parsed.overall), accuracy: clampScore(parsed.accuracy),
-    fluency: clampScore(parsed.fluency), completeness: clampScore(parsed.completeness),
-    issues: Array.isArray(parsed.issues) ? parsed.issues.slice(0, 12) : [],
-    tips: Array.isArray(parsed.tips) ? parsed.tips.slice(0, 6) : [],
-    drill: String(parsed.drill || "")
-  };
+  throw new Error(`模型调用失败，已依次尝试：${formatAttempts(attempts)}。可在设置里点「测试连接」自查 key 与模型可用性。`);
+}
+// Settings 自查: minimal text call per model in the chain.
+async function testGeminiConnection() {
+  const msg = $("testConnMsg");
+  msg.textContent = "测试中…";
+  try {
+    if (!state.staticMode) {
+      const { ok, status, data } = await api("/api/test-connection", { method: "POST", timeoutMs: 20000 });
+      msg.textContent = ok ? `✅ 连接成功（模型 ${data.model}）` : `❌ ${data.message || "失败（HTTP " + status + "）"}`;
+      return;
+    }
+    const key = $("geminiKeyInput").value.trim() || state.geminiKey;
+    if (!key) { msg.textContent = "❌ 还没填 key，先粘贴新生成的 key 再测试。"; return; }
+    const custom = $("geminiModelInput").value.trim();
+    const chain = [...new Set([custom && !EVAL_MODELS.includes(custom) ? custom : "", ...EVAL_MODELS].filter(Boolean))];
+    const attempts = [];
+    for (const model of chain) {
+      try {
+        await geminiDirect(model, {
+          contents: [{ role: "user", parts: [{ text: "Reply with OK" }] }],
+          generationConfig: { temperature: 0, maxOutputTokens: 8 }
+        }, { timeoutMs: 20000, key });
+        msg.textContent = `✅ 连接成功（模型 ${model} 可用）。记得点「保存到本浏览器」。`;
+        return;
+      } catch (e) {
+        attempts.push({ model, status: e.status || 0, message: e.message || String(e) });
+        const kind = classifyGeminiError(e);
+        if (kind === "key") { msg.textContent = `❌ key 无效或无权限（HTTP ${e.status}）：${e.message}`; return; }
+        if (kind === "quota") { msg.textContent = `❌ 配额不足/限流（HTTP 429）：${e.message}`; return; }
+      }
+    }
+    msg.textContent = `❌ 模型都不可用：${formatAttempts(attempts)}`;
+  } catch (e) {
+    msg.textContent = "❌ 网络错误：" + (e && e.message ? e.message : String(e));
+  }
 }
 
 async function playCurrent() {
   if (!state.dialogue) return;
   const sentence = state.dialogue.sentences[state.sentenceIdx];
   stopPlayback();
-  primeMicIfNeeded();
+  setPhase("reading", "朗读中…听完后自动开始录音跟读");
   const token = state.playToken;
   state.playing = true; setPlayingUI("playing");
   // Gemini TTS: via backend in server mode, direct from browser (user's own
@@ -540,7 +620,9 @@ async function speakWithBrowser(text, token, reason) {
   setTimeout(() => { if (speechSynthesis.speaking || speechSynthesis.pending) begin(session.speakCalledAt); }, 350);
 }
 
-function advanceSentence(isLast) {
+// Advance without auto-playing: the user presses the one button again.
+function advanceSentence() {
+  const isLast = state.sentenceIdx >= state.dialogue.sentences.length - 1;
   if (isLast) {
     const list = filtered();
     const idx = list.findIndex(d => d.id === state.dialogue.id);
@@ -551,190 +633,84 @@ function advanceSentence(isLast) {
   } else {
     state.sentenceIdx += 1; renderSentence();
   }
-  playCurrent();
-}
-function showGateActions(which) { // subset of ["skip","retry","continue"]
-  $("gateActions").classList.toggle("hidden", !which.length);
-  $("btnGateSkip").classList.toggle("hidden", !which.includes("skip"));
-  $("btnGateRetry").classList.toggle("hidden", !which.includes("retry"));
-  $("btnGateContinue").classList.toggle("hidden", !which.includes("continue"));
-}
-function hideGateActions() { showGateActions([]); }
-function setCountdown(text) {
-  const cd = $("countdown");
-  cd.textContent = text;
-  cd.classList.remove("hidden");
-}
-function cancelGate() {
-  const gate = state.gate;
-  if (!gate) return;
-  gate.cancelled = true;
-  if (gate.abort) gate.abort.abort(new Error("cancelled"));
-  state.gate = null;
-  hideGateActions();
-}
-const gateAlive = gate => state.gate === gate && !gate.cancelled && state.playing && !state.paused;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-// ai-gate-v1: sentence -> 7s shadowing recording -> wait for AI verdict.
-// Pass (overall >= PASS_SCORE) advances; fail replays this sentence and
-// shadows again; error/no-key/silence parks here with retry/continue.
-async function runShadowingGate(snapshot, isLast, token) {
-  const gate = { token, snapshot, isLast, cancelled: false, phase: "recording", abort: null, earlyFinish: false };
-  state.gate = gate;
-  showGateActions(["skip"]);
-  if (state.micDenied) {
-    gate.phase = "blocked";
-    showFeedback({ error: "麦克风权限被拒，无法自动录音纠正。允许权限后点「重新跟读」，或「继续下一句」。" }, snapshot);
-    setCountdown("自动纠音暂停：麦克风权限被拒");
-    showGateActions(["retry", "continue"]);
-    return;
-  }
-  const session = startAutoRecording(snapshot);
-  let remain = 7;
-  while (remain > 0 && gateAlive(gate) && !gate.earlyFinish) {
-    const recording = session && state.recSession === session;
-    setCountdown(recording
-      ? `● 跟读录音中…还剩 ${Math.ceil(remain)} 秒 — 大声跟读这一句，结束 AI 判断，通过（≥${PASS_SCORE} 分）才继续`
-      : `跟读时间 ${Math.ceil(remain)} 秒 — 现在大声跟读这一句`);
-    await sleep(250);
-    remain -= 0.25;
-  }
-  if (!gateAlive(gate)) return;
-  gate.phase = "judging";
-  setCountdown("AI 判断中…");
-  showGateActions(["skip"]);
-  const stopped = session ? await finishAutoRecording() : null;
-  if (!gateAlive(gate)) return;
-  if (!stopped || !stopped.blob) {
-    gate.phase = "blocked";
-    showFeedback({ error: "没录到声音（麦克风可能被占用或权限被拒）。点「重新跟读」再试，或「继续下一句」。" }, snapshot);
-    setCountdown("自动纠音暂停：没录到声音");
-    showGateActions(["retry", "continue"]);
-    return;
-  }
-  gate.abort = new AbortController();
-  const result = await evaluateRecording(stopped.blob, snapshot, { signal: gate.abort.signal, duration: stopped.duration });
-  if (!gateAlive(gate)) return;
-  if (result.ok && result.data.overall >= PASS_SCORE) {
-    gate.phase = "passed";
-    setCountdown(`✅ 通过（${result.data.overall} / ${PASS_SCORE} 分），进入下一句…`);
-    showGateActions([]);
-    await sleep(900);
-    if (!gateAlive(gate)) return;
-    state.gate = null;
-    advanceSentence(isLast);
-  } else if (result.ok) {
-    gate.phase = "failed";
-    setCountdown(`未通过（${result.data.overall} / ${PASS_SCORE} 分），重播本句，再跟读一次…`);
-    showGateActions(["skip"]);
-    await sleep(1600);
-    if (!gateAlive(gate)) return;
-    state.gate = null;
-    playCurrent();
-  } else {
-    gate.phase = "blocked";
-    setCountdown("自动纠音暂停：" + result.error);
-    showGateActions(["retry", "continue"]);
-  }
 }
 
 function onSentenceEnded() {
   stopHighlightLoop(); clearHighlight();
   state.browserSpeech = null;
-  $("progressBar").value = 100;
   const p = prog();
   if (!p.completed.includes(state.sentenceIdx)) p.completed.push(state.sentenceIdx);
   saveProgressSoon(); renderList();
-  if (!state.playing) { setPlayingUI("idle"); return; }
-  const isLast = state.sentenceIdx >= state.dialogue.sentences.length - 1;
-  const snapshot = {
-    dialogueId: state.dialogue.id, sentenceIdx: state.sentenceIdx,
-    target: state.dialogue.sentences[state.sentenceIdx].en
-  };
-  // Auto correction on: do not advance until the AI verdict passes.
-  if (state.gap && state.autoRecord) {
-    runShadowingGate(snapshot, isLast, state.playToken);
+  state.playing = false;
+  setPlayingUI("idle");
+  // Reading done -> immediately record the user's shadowing.
+  beginRecording();
+}
+
+async function beginRecording() {
+  const snapshot = currentSnapshot();
+  state.micDenied = false;
+  const session = { auto: true, snapshot, cancelled: false };
+  try {
+    const started = await startRecordingSession(session);
+    if (!started) throw new Error("录音未启动");
+  } catch (e) {
+    state.micDenied = true;
+    showFeedback({ error: "无法使用麦克风：请在浏览器地址栏允许麦克风权限后重试（需要 https 或 localhost）。" }, snapshot);
+    setPhase("error", "麦克风不可用，允许权限后点「重试」");
     return;
   }
-  const wait = state.gap ? 7 : 0.6;
-  let remain = wait;
-  const cd = $("countdown");
-  cd.classList.remove("hidden");
-  const tick = () => {
-    if (!state.playing) { cd.classList.add("hidden"); return; }
-    cd.textContent = isLast
-      ? `${Math.ceil(remain)} 秒后播放下一节对话…（跟读时间）`
-      : state.gap ? `跟读时间 ${Math.ceil(remain)} 秒 — 现在大声跟读这一句` : "下一句…";
-    if (remain <= 0) {
-      cd.classList.add("hidden");
-      if (!state.playing || state.paused) return;
-      advanceSentence(isLast);
-      return;
-    }
-    remain -= 0.25;
-    state.gapTimer = setTimeout(tick, 250);
-  };
-  tick();
+  setPhase("recording", "● 录音中 — 大声读这一句，读完点按钮结束并发送给 AI 纠正");
+  const t0 = Date.now();
+  clearInterval(state.recTimerId);
+  state.recTimerId = setInterval(() => {
+    const sec = Math.floor((Date.now() - t0) / 1000);
+    $("btnMain").textContent = `跟读录音中 ${sec}s（读完点我结束）`;
+    if (sec >= MAX_RECORD_SEC) finishRecordingAndJudge();
+  }, 250);
 }
-$("btnPlay").onclick = () => {
-  if (state.playing && !state.paused) {
-    state.paused = true;
-    if (state.audio) state.audio.pause();
-    if ("speechSynthesis" in window) speechSynthesis.pause();
-    if (state.browserSpeech) state.browserSpeech.pausedAt = performance.now();
-    stopHighlightLoop(); clearTimeout(state.gapTimer);
-    cancelGate();
-    cancelAutoRecording();
-    $("countdown").classList.add("hidden");
-    setPlayingUI("paused");
-  } else if (state.playing && state.paused) {
-    state.paused = false; setPlayingUI("playing");
-    if (state.audio && !state.audio.ended) state.audio.play();
-    else if ("speechSynthesis" in window && speechSynthesis.paused && state.browserSpeech) {
-      const session = state.browserSpeech;
-      if (session.pausedAt !== null) session.accumulatedPause += performance.now() - session.pausedAt;
-      session.pausedAt = null;
-      speechSynthesis.resume();
-      if (session.startedAt !== null) startBrowserHighlight(session);
-    }
-    else playCurrent();
-  } else playCurrent();
-};
-$("btnPrev").onclick = () => { if (state.sentenceIdx > 0) { cancelGate(); cancelAutoRecording(); state.sentenceIdx--; renderSentence(); if (state.playing) playCurrent(); } };
-$("btnNext").onclick = () => { if (state.sentenceIdx < state.dialogue.sentences.length - 1) { cancelGate(); cancelAutoRecording(); state.sentenceIdx++; renderSentence(); if (state.playing) playCurrent(); } };
-$("btnReplay").onclick = () => playCurrent();
-$("btnGateSkip").onclick = () => {
-  const gate = state.gate;
-  if (!gate) return;
-  const isLast = gate.isLast;
-  cancelGate(); cancelAutoRecording();
-  $("countdown").classList.add("hidden");
-  advanceSentence(isLast);
-};
-$("btnGateContinue").onclick = () => {
-  const gate = state.gate;
-  if (!gate) return;
-  const isLast = gate.isLast;
-  cancelGate(); cancelAutoRecording();
-  $("countdown").classList.add("hidden");
-  advanceSentence(isLast);
-};
-$("btnGateRetry").onclick = () => {
-  if (!state.gate) return;
-  state.micDenied = false; // retry also re-asks for the microphone
-  cancelGate(); cancelAutoRecording();
-  $("countdown").classList.add("hidden");
-  state.playing = true; state.paused = false;
-  playCurrent();
-};
-$("progressBar").oninput = e => {
-  const ratio = Number(e.target.value) / 100;
-  highlightAtRatio(currentBoundaries(), ratio);
-  if (state.audio && state.audio.duration) {
-    const seg = state.audioSegment;
-    state.audio.currentTime = seg ? seg.start + ratio * (seg.end - seg.start) : ratio * state.audio.duration;
+
+async function finishRecordingAndJudge() {
+  if (state.phase !== "recording") return;
+  clearInterval(state.recTimerId);
+  const snapshot = currentSnapshot();
+  setPhase("judging", "AI 判断中…");
+  const stopped = await finishRecording();
+  if (!stopped || !stopped.blob) {
+    showFeedback({ error: "没录到声音（麦克风可能被占用或权限被拒）。" }, snapshot);
+    setPhase("error", "没录到声音，点「重试」再来一次");
+    return;
   }
+  const result = await evaluateRecording(stopped.blob, snapshot, { duration: stopped.duration });
+  if (result.ok && result.data.overall >= PASS_SCORE) {
+    advanceSentence();
+    setPhase("idle", `✅ 通过（${result.data.overall} / ${PASS_SCORE} 分），已到下一句，点按钮继续`);
+  } else if (result.ok) {
+    setPhase("failed", `未通过（${result.data.overall} / ${PASS_SCORE} 分），看纠正建议后点「再读一次」`);
+  } else {
+    setPhase("error", "纠音失败，原因见下方；处理后点「重试」");
+  }
+}
+
+async function startFlow() {
+  if (!state.dialogue) return;
+  if (state.staticMode && !state.geminiKey) {
+    showFeedback({ error: "还没填 Gemini key：朗读会先用浏览器语音，但 AI 纠音需要 key。请点右上角「设置」填入新生成的 key（只存本浏览器），可用设置里的「测试连接」自查。" }, currentSnapshot());
+  } else if (!state.staticMode && !state.geminiConfigured) {
+    showFeedback({ error: "服务端还没配置 GEMINI_API_KEY：朗读会先用浏览器语音，但 AI 纠音不可用。" }, currentSnapshot());
+  }
+  setPhase("reading", "朗读中…听完后自动开始录音跟读");
+  if (!(await primeMic())) {
+    showFeedback({ error: "无法使用麦克风：请在浏览器地址栏允许麦克风权限后重试（需要 https 或 localhost）。" }, currentSnapshot());
+    setPhase("error", "麦克风不可用，允许权限后点「重试」");
+    return;
+  }
+  playCurrent();
+}
+$("btnMain").onclick = () => {
+  if (state.phase === "recording") { finishRecordingAndJudge(); return; }
+  if (state.phase === "reading" || state.phase === "judging") return;
+  startFlow();
 };
 $("levelSelect").onchange = e => {
   state.filter = e.target.value;
@@ -744,38 +720,6 @@ $("levelSelect").onchange = e => {
   $("dialogueList").classList.remove("hidden");
 };
 $("dialoguePicker").onclick = () => $("dialogueList").classList.toggle("hidden");
-
-function bindSwitch(id, key, onChange) {
-  const sync = () => {
-    $(id).classList.toggle("on", state[key]);
-    $(id).setAttribute("aria-checked", String(state[key]));
-  };
-  sync();
-  $(id).onclick = () => {
-    state[key] = !state[key];
-    sync();
-    if (key === "highlight" && !state.highlight) clearHighlight();
-    if (onChange) onChange(state[key]);
-  };
-}
-bindSwitch("toggleGap", "gap"); bindSwitch("toggleHighlight", "highlight");
-bindSwitch("toggleAutoRecord", "autoRecord", on => {
-  localStorage.setItem("autoRecord", on ? "1" : "0");
-  if (!on) {
-    // Turning auto correction off mid-gate releases the wait and moves on.
-    const gate = state.gate;
-    cancelGate(); cancelAutoRecording();
-    $("countdown").classList.add("hidden");
-    if (gate && state.playing && !state.paused) advanceSentence(gate.isLast);
-  } else primeMicIfNeeded();
-});
-$("rateDown").onclick = () => setRate(state.rate - 0.1);
-$("rateUp").onclick = () => setRate(state.rate + 0.1);
-function setRate(r) {
-  state.rate = Math.round(Math.max(0.5, Math.min(2, r)) * 10) / 10;
-  $("rateLabel").textContent = `速率:${state.rate.toFixed(1)}x`;
-  if (state.audio) { state.audio.preservesPitch = true; state.audio.webkitPreservesPitch = true; state.audio.playbackRate = state.rate; }
-}
 
 // --- word popover / vocab ---
 $("wordClose").onclick = () => $("wordPop").classList.add("hidden");
@@ -836,13 +780,14 @@ function refreshKeySettings() {
   $("geminiTtsModelInput").value = state.geminiTtsModel;
   if (state.staticMode) {
     $("geminiStatus").textContent = state.geminiKey
-      ? `静态版：已保存浏览器 key（评估模型 ${state.geminiModel}，TTS 模型 ${state.geminiTtsModel}），直连 Google Gemini。`
-      : "静态版：还没填 Gemini key。当前用浏览器语音朗读，纠音可用离线估算；填入新生成的 key 后启用 AI 纠音与 Gemini 声音。";
+      ? `静态版：已保存浏览器 key（纠音模型链 ${evalModelChain().join(" → ")}，TTS 模型 ${state.geminiTtsModel}），直连 Google Gemini。`
+      : "静态版：还没填 Gemini key。朗读用浏览器语音，AI 纠音需要填入新生成的 key。";
   }
 }
+$("btnTestConn").onclick = () => testGeminiConnection();
 $("btnSaveKey").onclick = () => {
   state.geminiKey = $("geminiKeyInput").value.trim();
-  state.geminiModel = $("geminiModelInput").value.trim() || "gemini-flash-latest";
+  state.geminiModel = $("geminiModelInput").value.trim();
   state.geminiTtsModel = SUPPORTED_TTS_MODELS.includes($("geminiTtsModelInput").value.trim()) ? $("geminiTtsModelInput").value.trim() : DEFAULT_TTS_MODEL;
   state.ttsModelFailures = {};
   localStorage.setItem("geminiKey", state.geminiKey);
@@ -904,36 +849,24 @@ $("btnImport").onclick = async () => {
   $("tedModal").classList.add("hidden");
 };
 
-// --- shadowing recording (auto-record-v1) ---
-// During the 7s shadowing gap recording starts automatically and the
-// correction is submitted when the gap ends, before the next TTS plays.
+// --- shadowing recording (one-button-v1) ---
+// Reading ends -> recording starts; user taps the button when done
+// (or 15s cap) and the recording goes straight to AI correction.
 function currentSnapshot() {
   return {
     dialogueId: state.dialogue.id, sentenceIdx: state.sentenceIdx,
     target: state.dialogue.sentences[state.sentenceIdx].en
   };
 }
-function primeMicIfNeeded() {
-  if (!state.autoRecord || !state.gap || state.micPrimed || state.micDenied || state.micPriming) return;
-  if (navigator.userActivation && !navigator.userActivation.isActive) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    state.micDenied = true;
-    showFeedback({ error: "这个浏览器不支持麦克风录音，自动录音纠正已暂停（播放不受影响）。" });
-    return;
-  }
-  state.micPriming = true;
-  navigator.mediaDevices.getUserMedia({ audio: true })
-    .then(stream => { stream.getTracks().forEach(t => t.stop()); state.micPrimed = true; })
-    .catch(() => {
-      state.micDenied = true;
-      showFeedback({ error: "麦克风权限被拒，自动录音纠正已暂停（播放不受影响）。允许权限后点下方「开始录音」可重试。" });
-    })
-    .finally(() => { state.micPriming = false; });
-}
-function setRecordingUI(on) {
-  $("btnRecord").textContent = on ? "■ 停止录音" : (state.recBlob ? "● 重新录音" : "● 开始录音");
-  $("btnRecord").classList.toggle("recording", on);
-  $("recTimer").classList.toggle("hidden", !on);
+async function primeMic() {
+  if (state.micPrimed) return true;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach(t => t.stop());
+    state.micPrimed = true; state.micDenied = false;
+    return true;
+  } catch { state.micDenied = true; return false; }
 }
 async function startRecordingSession(session) {
   state.recSession = session;
@@ -965,34 +898,15 @@ async function startRecordingSession(session) {
     state.recUrl = URL.createObjectURL(blob);
     state.recording = null;
     if (state.recSession === session) state.recSession = null;
-    clearInterval(state._recT);
-    setRecordingUI(false);
-    $("btnPlayMine").disabled = false; $("btnEvaluate").disabled = false;
     session.resolveStop({ blob, duration, cancelled: session.cancelled });
   };
   state.recording = rec;
   rec.start();
-  setRecordingUI(true);
-  const t0 = session.startedAt;
-  $("recTimer").textContent = "00:00";
-  state._recT = setInterval(() => { $("recTimer").textContent = fmt((Date.now() - t0) / 1000); }, 250);
   return true;
 }
-function startAutoRecording(snapshot) {
-  if (state.recording || state.recSession) return null;
-  const session = { auto: true, snapshot, cancelled: false };
-  startRecordingSession(session).catch(() => {
-    state.micDenied = true;
-    // Wake the gate immediately so it parks with retry/continue instead
-    // of counting down a recording that never started.
-    if (state.gate && state.gate.snapshot === snapshot) state.gate.earlyFinish = true;
-    else showFeedback({ error: "麦克风权限被拒，自动录音纠正已暂停。允许权限后点下方「开始录音」可重试。" }, snapshot);
-  });
-  return session;
-}
-async function finishAutoRecording() {
+async function finishRecording() {
   const session = state.recSession;
-  if (!session || !session.auto) return null;
+  if (!session) return null;
   if (state.recording) {
     state.recording.stop();
     return Promise.race([
@@ -1004,33 +918,14 @@ async function finishAutoRecording() {
   if (state.recSession === session) state.recSession = null;
   return null;
 }
-function cancelAutoRecording() {
+function cancelRecording() {
+  clearInterval(state.recTimerId);
   const session = state.recSession;
-  if (!session || !session.auto) return;
+  if (!session) return;
   session.cancelled = true;
   if (state.recording) state.recording.stop();
   else if (state.recSession === session) state.recSession = null;
 }
-$("btnRecord").onclick = async () => {
-  if (state.recording) {
-    // Stopping an auto recording early jumps straight to AI judging.
-    if (state.recSession && state.recSession.auto) {
-      if (state.gate) state.gate.earlyFinish = true;
-      else finishAutoRecording();
-    } else state.recording.stop();
-    return;
-  }
-  if (state.recSession) return; // auto recording still starting
-  state.micDenied = false; // manual click is the retry after a denial
-  stopPlayback();
-  try {
-    await startRecordingSession({ auto: false, snapshot: currentSnapshot(), cancelled: false });
-  } catch {
-    state.micDenied = true;
-    showFeedback({ error: "无法使用麦克风：请在浏览器地址栏允许麦克风权限后重试（录音功能需要 https 或 localhost）。" });
-  }
-};
-$("btnPlayMine").onclick = () => { if (state.recUrl) new Audio(state.recUrl).play(); };
 
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -1094,9 +989,7 @@ async function evaluateRecording(blob, snapshot, opts) {
     const audioBase64 = await blobToBase64(prepared.blob);
     if (state.staticMode) {
       if (!state.geminiKey) {
-        state.offlineTarget = snapshot;
-        $("btnOffline").classList.remove("hidden");
-        const error = "还没填 Gemini key（右上角「设置」里填，只存本浏览器），暂时不能 AI 纠音。可以点下方「离线估算」再读一遍（离线估算，只能看漏词/错词）。";
+        const error = "还没填 Gemini key（右上角「设置」里填，只存本浏览器），暂时不能 AI 纠音。填好后可用设置里的「测试连接」确认。";
         showFeedback({ error }, snapshot);
         return { ok: false, code: "no_key", error };
       }
@@ -1111,13 +1004,11 @@ async function evaluateRecording(blob, snapshot, opts) {
     });
     if (ok) { showFeedback(data, snapshot); recordScoreFor(snapshot, data.overall); return { ok: true, data }; }
     if (status === 503 && data.error === "no_key") {
-      state.offlineTarget = snapshot;
-      $("btnOffline").classList.remove("hidden");
-      const error = "服务端还没配置 GEMINI_API_KEY，暂时不能 AI 纠音。可以点下方「离线估算」再读一遍（离线估算，只能看漏词/错词）。";
+      const error = "服务端还没配置 GEMINI_API_KEY，暂时不能 AI 纠音。";
       showFeedback({ error }, snapshot);
       return { ok: false, code: "no_key", error };
     }
-    throw new Error(data.message || `纠音失败（HTTP ${status}）`);
+    throw new Error((data.message || `纠音失败（HTTP ${status}）`) + (data.attempts ? ` 尝试记录：${formatAttempts(data.attempts)}` : ""));
   } catch (e) {
     if (signal && signal.aborted) return { ok: false, code: "cancelled", error: "已取消" };
     let error = "纠音失败：" + (e && e.message ? e.message : "网络错误");
@@ -1126,16 +1017,6 @@ async function evaluateRecording(blob, snapshot, opts) {
     return { ok: false, code: "failed", error };
   }
 }
-$("btnEvaluate").onclick = async () => {
-  if (!state.recBlob || state.evaluating || (state.gate && state.gate.phase === "judging")) return;
-  state.evaluating = true;
-  $("btnEvaluate").disabled = true; $("btnEvaluate").textContent = "AI 判断中…";
-  try { await evaluateRecording(state.recBlob, currentSnapshot()); }
-  finally {
-    state.evaluating = false;
-    $("btnEvaluate").disabled = false; $("btnEvaluate").textContent = "AI 纠音";
-  }
-};
 function recordScoreFor(snapshot, score) {
   const p = state.progress[snapshot.dialogueId] ||
     (state.progress[snapshot.dialogueId] = { sentenceIdx: 0, completed: [], scores: [] });
@@ -1144,44 +1025,7 @@ function recordScoreFor(snapshot, score) {
   saveProgressSoon(); renderList();
 }
 
-// Offline fallback: SpeechRecognition + word-diff estimate.
-$("btnOffline").onclick = () => {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { showFeedback({ error: "这个浏览器不支持语音识别离线估算（可用 Chrome）。配置 Gemini 后可直接 AI 纠音。" }); return; }
-  const snapshot = state.offlineTarget || currentSnapshot();
-  stopPlayback();
-  const rec = new SR(); rec.lang = "en-US"; rec.interimResults = false;
-  $("btnOffline").textContent = "正在听…请读出这一句";
-  rec.onresult = e => {
-    const heard = e.results[0][0].transcript;
-    showFeedback(offlineScore(snapshot.target, heard), snapshot);
-  };
-  rec.onerror = () => showFeedback({ error: "离线识别失败，请再试一次或检查麦克风权限。" }, snapshot);
-  rec.onend = () => { $("btnOffline").textContent = "离线估算（再读一遍）"; };
-  rec.start();
-};
-function offlineScore(target, heard) {
-  const t = wordsOf(target).map(norm).filter(Boolean);
-  const h = wordsOf(heard).map(norm).filter(Boolean);
-  const dp = Array.from({ length: t.length + 1 }, (_, i) => [i, ...Array(h.length).fill(0)]);
-  for (let j = 0; j <= h.length; j++) dp[0][j] = j;
-  for (let i = 1; i <= t.length; i++) for (let j = 1; j <= h.length; j++) {
-    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (t[i - 1] === h[j - 1] ? 0 : 1));
-  }
-  const dist = dp[t.length][h.length];
-  const overall = Math.max(0, Math.round(100 * (1 - dist / Math.max(t.length, h.length, 1))));
-  const heardSet = new Set(h);
-  const issues = t.filter(w => !heardSet.has(w)).map(w => ({ word: w, type: "missing", heard: "", hint: "识别结果里没听到这个词，检查是否漏读或发音不清。" }));
-  return {
-    source: "offline", transcript: heard, overall, accuracy: overall,
-    fluency: overall, completeness: Math.round(100 * t.filter(w => heardSet.has(w)).length / Math.max(1, t.length)),
-    issues, tips: ["这是浏览器识别的离线估算，只能看漏词/错词，不能判断音素级发音。配置 Gemini 后可获得逐词纠音。"], drill: "把标红的词单独慢读三遍，再整句跟读。"
-  };
-}
-
 function showFeedback(f, snapshot) {
-  const details = $("shadowDetails");
-  if (details) details.open = true;
   const box = $("feedback");
   box.classList.remove("hidden");
   const header = snapshot
@@ -1197,10 +1041,10 @@ function showFeedback(f, snapshot) {
     el.classList.toggle("problem", state.problemWords.has(norm(el.dataset.word)));
   });
   const verdict = typeof f.overall === "number"
-    ? `<p><strong>${f.overall >= PASS_SCORE ? "✅ 通过" : "未通过"}</strong>（总分 ${f.overall}，通过线 ${PASS_SCORE} 分）</p>` : "";
+    ? `<p><strong>${f.overall >= PASS_SCORE ? "✅ 通过" : "未通过"}</strong>（总分 ${f.overall}，通过线 ${PASS_SCORE} 分${f.model ? "，模型 " + escapeHtml(f.model) : ""}）</p>` : "";
   box.innerHTML = header + verdict + `
     <div class="score-row">
-      <div class="score"><b>${f.overall}</b><span>总分${f.source === "offline" ? "（离线估算）" : "（Gemini）"}</span></div>
+      <div class="score"><b>${f.overall}</b><span>总分（Gemini）</span></div>
       <div class="score"><b>${f.accuracy}</b><span>准确度</span></div>
       <div class="score"><b>${f.fluency}</b><span>流利度</span></div>
       <div class="score"><b>${f.completeness}</b><span>完整度</span></div>
@@ -1225,8 +1069,8 @@ function showFeedback(f, snapshot) {
     const health = await api("/api/health").catch(() => ({ data: {} }));
     state.geminiConfigured = Boolean(health.data.geminiConfigured);
     $("geminiStatus").textContent = state.geminiConfigured
-      ? `Gemini 已配置（评估模型 ${health.data.model}，TTS 模型 ${health.data.ttsModel}）。`
-      : "Gemini 未配置：当前使用浏览器语音朗读，纠音可用离线估算。在服务端设置 GEMINI_API_KEY 后重启即可启用 AI 纠音与 Gemini 声音。";
+      ? `Gemini 已配置（纠音模型链 ${(health.data.models || [health.data.model]).join(" → ")}，TTS 模型 ${health.data.ttsModel}）。`
+      : "Gemini 未配置：朗读使用浏览器语音，AI 纠音不可用。在服务端设置 GEMINI_API_KEY 后重启即可启用。";
     const [dlg, prg, voc] = await Promise.all([api("/api/dialogues"), api("/api/progress"), api("/api/vocab")]);
     state.dialogues = dlg.data.dialogues || [];
     state.tedCatalog = dlg.data.tedCatalog || [];

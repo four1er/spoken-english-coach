@@ -18,7 +18,9 @@ try {
 
 const PORT = Number(process.env.PORT || 4173);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "";
+const EVAL_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"];
+const EVAL_MODEL_CHAIN = [...new Set([GEMINI_MODEL && !EVAL_MODELS.includes(GEMINI_MODEL) ? GEMINI_MODEL : "", ...EVAL_MODELS].filter(Boolean))];
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
 const SUPPORTED_TTS_MODELS = [DEFAULT_TTS_MODEL, "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
 const GEMINI_TTS_MODEL = SUPPORTED_TTS_MODELS.includes(process.env.GEMINI_TTS_MODEL) ? process.env.GEMINI_TTS_MODEL : DEFAULT_TTS_MODEL;
@@ -81,8 +83,9 @@ async function geminiGenerate(model, payload, timeoutMs = 30000) {
   }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const msg = (data && data.error && data.error.message) || "请求失败";
-    throw new Error(`Gemini HTTP ${r.status}（模型 ${model}）：${msg}`);
+    const err = new Error((data && data.error && data.error.message) || "请求失败");
+    err.status = r.status; err.model = model;
+    throw err;
   }
   return data;
 }
@@ -169,7 +172,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   const p = url.pathname;
   try {
-    if (p === "/api/health") return sendJson(res, 200, { ok: true, geminiConfigured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, ttsModel: GEMINI_TTS_MODEL, voice: GEMINI_VOICE });
+    if (p === "/api/health") return sendJson(res, 200, { ok: true, geminiConfigured: Boolean(GEMINI_API_KEY), model: EVAL_MODEL_CHAIN[0], models: EVAL_MODEL_CHAIN, ttsModel: GEMINI_TTS_MODEL, voice: GEMINI_VOICE });
 
     if (p === "/api/dialogues" && req.method === "GET") {
       return sendJson(res, 200, { dialogues: [...dialogues, ...store.imported], tedCatalog });
@@ -220,6 +223,25 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (p === "/api/test-connection" && req.method === "POST") {
+      if (!GEMINI_API_KEY) return sendJson(res, 503, { error: "no_key", message: "服务端未配置 GEMINI_API_KEY。" });
+      const attempts = [];
+      for (const model of EVAL_MODEL_CHAIN) {
+        try {
+          await geminiGenerate(model, {
+            contents: [{ role: "user", parts: [{ text: "Reply with OK" }] }],
+            generationConfig: { temperature: 0, maxOutputTokens: 8 }
+          }, 20000);
+          return sendJson(res, 200, { ok: true, model });
+        } catch (e) {
+          attempts.push({ model, status: e.status || 0, message: cleanStr(e.message, 200) });
+          if (e.status === 401 || e.status === 403) return sendJson(res, 502, { error: "key", message: `key 无效或无权限（HTTP ${e.status}）：${cleanStr(e.message, 200)}`, attempts });
+          if (e.status === 429) return sendJson(res, 502, { error: "quota", message: `配额不足/限流（HTTP 429）：${cleanStr(e.message, 200)}`, attempts });
+        }
+      }
+      return sendJson(res, 502, { error: "models_unavailable", message: "模型都不可用", attempts });
+    }
+
     if (p === "/api/tts" && req.method === "POST") {
       const b = await readJson(req);
       const text = cleanStr(b.text, 600).trim();
@@ -263,18 +285,38 @@ const server = http.createServer(async (req, res) => {
         '"tips":["concrete correction tip in Chinese"],"drill":"one short retry drill in Chinese"}',
         "Be specific about sounds (th, r/l, vowels, final consonants, word stress, linking). If the recording is silent or unintelligible, scores should be near 0 and say so in tips."
       ].join("\n");
-      const data = await geminiGenerate(GEMINI_MODEL, {
-        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType, data: audioBase64 } }] }],
-        generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
-      });
-      let parsed;
-      try { parsed = JSON.parse(firstText(data)); }
-      catch {
-        const raw = cleanStr(firstText(data) || JSON.stringify(data), 300);
-        return sendJson(res, 502, { error: "bad_model_json", message: `模型返回不是 JSON（模型 ${GEMINI_MODEL}）：${raw}` });
+      const attempts = [];
+      let parsed = null, usedModel = "";
+      for (const model of EVAL_MODEL_CHAIN) {
+        for (const jsonMode of [true, false]) {
+          try {
+            const generationConfig = { temperature: 0.2 };
+            if (jsonMode) generationConfig.responseMimeType = "application/json";
+            const data = await geminiGenerate(model, {
+              contents: [{ role: "user", parts: [{ text: prompt }, { inlineData: { mimeType, data: audioBase64 } }] }],
+              generationConfig
+            });
+            const text = firstText(data);
+            try { parsed = JSON.parse(text); } catch {
+              const a = text.indexOf("{"), b = text.lastIndexOf("}");
+              if (a >= 0 && b > a) { try { parsed = JSON.parse(text.slice(a, b + 1)); } catch { /* fallthrough */ } }
+            }
+            if (!parsed) throw new Error(`模型返回不是 JSON：${cleanStr(text || JSON.stringify(data), 300)}`);
+            usedModel = model;
+            break;
+          } catch (e) {
+            attempts.push({ model, status: e.status || 0, message: cleanStr(e.message, 200) });
+            if (e.status === 401 || e.status === 403) return sendJson(res, 502, { error: "key", message: `Gemini key 无效或无权限（HTTP ${e.status}）：${cleanStr(e.message, 200)}`, attempts });
+            if (e.status === 429) return sendJson(res, 502, { error: "quota", message: `Gemini 配额不足/限流（HTTP 429）：${cleanStr(e.message, 200)}`, attempts });
+            if (e.status === 400 && jsonMode) continue;
+            break;
+          }
+        }
+        if (parsed) break;
       }
+      if (!parsed) return sendJson(res, 502, { error: "evaluate_failed", message: "模型调用失败，已依次尝试全部纠音模型", attempts });
       const result = {
-        source: "gemini",
+        source: "gemini", model: usedModel,
         transcript: cleanStr(parsed.transcript, 600),
         overall: clampScore(parsed.overall), accuracy: clampScore(parsed.accuracy),
         fluency: clampScore(parsed.fluency), completeness: clampScore(parsed.completeness),
@@ -312,5 +354,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Spoken Coach running at http://localhost:${PORT}`);
-  console.log(`Gemini configured: ${Boolean(GEMINI_API_KEY)} (model=${GEMINI_MODEL}, tts=${GEMINI_TTS_MODEL})`);
+  console.log(`Gemini configured: ${Boolean(GEMINI_API_KEY)} (models=${EVAL_MODEL_CHAIN.join(">")}, tts=${GEMINI_TTS_MODEL})`);
 });

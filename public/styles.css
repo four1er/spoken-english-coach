@@ -97,3 +97,9 @@ textarea{width:100%;margin-bottom:10px;resize:vertical}
   .brand-name{font-size:19px}.pill{padding:7px 12px;font-size:13px}
   .dialogue-item .meta{display:none}
 }
+.main-actions{display:flex;justify-content:center;margin-top:22px}
+.main-btn{border:none;border-radius:999px;padding:18px 44px;font:inherit;font-size:20px;font-weight:850;color:#fff;background:linear-gradient(145deg,#fb923c,#ea580c);box-shadow:0 14px 32px rgba(234,88,12,.42);cursor:pointer;min-width:min(420px,90%)}
+.main-btn:disabled{opacity:.65;cursor:default}
+.main-btn.recording{background:linear-gradient(145deg,#ef4444,#dc2626);box-shadow:0 14px 32px rgba(220,38,38,.42);animation:recpulse 1.2s ease-in-out infinite}
+@keyframes recpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.03)}}
+.card .feedback{margin-top:18px;text-align:left}

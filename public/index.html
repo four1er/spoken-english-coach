@@ -22,26 +22,6 @@
 </header>
 
 <main class="card" id="playerCard">
-  <div class="settings-row">
-    <label class="switch-wrap" title="开启句子播放间隔">
-      <span class="switch-label"><strong>7秒</strong></span>
-      <button class="switch on" id="toggleGap" role="switch" aria-checked="true" aria-label="7秒跟读间隔"><span></span></button>
-    </label>
-    <label class="switch-wrap" title="播放时高亮单词">
-      <span class="switch-label"><strong>高亮</strong></span>
-      <button class="switch on" id="toggleHighlight" role="switch" aria-checked="true" aria-label="逐词高亮"><span></span></button>
-    </label>
-    <label class="switch-wrap" title="跟读间隔自动录音并纠音">
-      <span class="switch-label"><strong>自动纠音</strong></span>
-      <button class="switch on" id="toggleAutoRecord" role="switch" aria-checked="true" aria-label="自动录音纠正"><span></span></button>
-    </label>
-    <div class="rate-wrap">
-      <button class="rate-btn" id="rateDown" aria-label="减速">−</button>
-      <span id="rateLabel">速率:1.0x</span>
-      <button class="rate-btn" id="rateUp" aria-label="加速">+</button>
-    </div>
-  </div>
-
   <div class="selectors">
     <select id="levelSelect" aria-label="难度">
       <option value="All">所有标签</option><option value="Easy">Easy</option>
@@ -70,37 +50,13 @@
   </section>
 
   <div class="countdown hidden" id="countdown"></div>
-  <div class="gate-actions hidden" id="gateActions">
-    <button class="action-btn hidden" id="btnGateRetry">重新跟读</button>
-    <button class="action-btn hidden" id="btnGateContinue">继续下一句</button>
-    <button class="action-btn hidden" id="btnGateSkip">跳过这句</button>
-  </div>
-
-  <div class="controls">
-    <button class="side-btn" id="btnPrev" aria-label="上一句">⏮<small>上一句</small></button>
-    <button class="play-btn" id="btnPlay" aria-label="开启电台">▶</button>
-    <button class="side-btn" id="btnNext" aria-label="下一句">⏭<small>下一句</small></button>
-  </div>
-  <div class="progress-row">
-    <span id="progressText">进度: 00:00</span>
-    <input type="range" id="progressBar" min="0" max="100" value="0" aria-label="进度">
-    <span id="durationText">时长: 00:00</span>
-  </div>
-  <div class="sentence-meta"><span id="sentenceMeta"></span><span class="tts-source" id="ttsSource">朗读来源：—</span><button class="link-btn" id="btnReplay" title="重播本句" aria-label="重播本句">↻</button></div>
-
-</main>
-
-<details class="shadow-panel" id="shadowDetails">
-  <summary>跟读纠音</summary>
-  <div class="shadow-actions">
-    <button class="action-btn record" id="btnRecord">● 开始录音</button>
-    <span class="rec-timer hidden" id="recTimer">00:00</span>
-    <button class="action-btn" id="btnPlayMine" disabled>▶ 我的录音</button>
-    <button class="action-btn primary" id="btnEvaluate" disabled>AI 纠音</button>
-    <button class="action-btn hidden" id="btnOffline">离线估算（再读一遍）</button>
+  <div class="main-actions">
+    <button class="main-btn" id="btnMain">朗读并纠正</button>
   </div>
   <div class="feedback hidden" id="feedback"></div>
-</details>
+  <div class="sentence-meta"><span id="sentenceMeta"></span><span class="tts-source" id="ttsSource">朗读来源：—</span></div>
+
+</main>
 
 <footer>口语电台 · 个人非商业学习 · TED 内容归 TED 及演讲者所有</footer>
 
@@ -136,6 +92,10 @@
   <div class="modal-box">
     <div class="modal-head"><h2>设置</h2><button class="link-btn" data-close="settingsModal">关闭</button></div>
     <p class="note" id="geminiStatus">正在检查 Gemini 配置…</p>
+    <div>
+      <button class="action-btn" id="btnTestConn">测试连接</button>
+      <span class="note" id="testConnMsg"></span>
+    </div>
     <label class="field">Gemini 声音
       <select id="voiceSelect"><option>Sulafat</option><option>Aoede</option><option>Kore</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Leda</option><option>Orus</option><option>Zephyr</option><option>Achird</option><option>Sadaltager</option><option>Laomedeia</option></select>
     </label>
@@ -144,7 +104,7 @@
         <input id="geminiKeyInput" type="password" autocomplete="off" placeholder="粘贴你新生成的 key">
       </label>
       <label class="field">纠音模型
-        <input id="geminiModelInput" type="text" autocomplete="off" placeholder="gemini-flash-latest">
+        <input id="geminiModelInput" type="text" autocomplete="off" placeholder="留空自动：gemini-3.8-flash → gemini-flash-latest → gemini-3.5-flash-lite">
       </label>
       <label class="field">TTS 模型
         <select id="geminiTtsModelInput"><option>gemini-3.8-flash-tts</option><option>gemini-3.8-flash-lite-tts</option><option>gemini-3.1-flash-tts-preview</option></select>
