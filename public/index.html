@@ -70,6 +70,11 @@
   </section>
 
   <div class="countdown hidden" id="countdown"></div>
+  <div class="gate-actions hidden" id="gateActions">
+    <button class="action-btn hidden" id="btnGateRetry">重新跟读</button>
+    <button class="action-btn hidden" id="btnGateContinue">继续下一句</button>
+    <button class="action-btn hidden" id="btnGateSkip">跳过这句</button>
+  </div>
 
   <div class="controls">
     <button class="side-btn" id="btnPrev" aria-label="上一句">⏮<small>上一句</small></button>
@@ -156,6 +161,7 @@
 </div>
 
 <script src="timing.js"></script>
+<script src="wav.js"></script>
 <script src="content-data.js"></script>
 <script src="app.js"></script>
 </body>

@@ -63,17 +63,26 @@ async function readJson(req, limitBytes = 1024 * 1024) {
 const clampScore = v => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
 const cleanStr = (v, max = 500) => String(v == null ? "" : v).slice(0, max);
 
-async function geminiGenerate(model, payload) {
+async function geminiGenerate(model, payload, timeoutMs = 30000) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-goog-api-key": GEMINI_API_KEY },
-    body: JSON.stringify(payload)
-  });
+  let r;
+  try {
+    r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-goog-api-key": GEMINI_API_KEY },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (e) {
+    if (e && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      throw new Error(`Gemini 判断超时（模型 ${model}，${Math.round(timeoutMs / 1000)} 秒无响应）`);
+    }
+    throw e;
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const msg = (data && data.error && data.error.message) || `Gemini HTTP ${r.status}`;
-    throw new Error(msg);
+    const msg = (data && data.error && data.error.message) || "请求失败";
+    throw new Error(`Gemini HTTP ${r.status}（模型 ${model}）：${msg}`);
   }
   return data;
 }
@@ -241,7 +250,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readJson(req, 12 * 1024 * 1024);
       const target = cleanStr(b.target, 600).trim();
       const audioBase64 = String(b.audioBase64 || "");
-      const mimeType = /^audio\/[a-z0-9.+-]+$/i.test(b.mimeType || "") ? b.mimeType : "audio/webm";
+      const mimeType = /^audio\/[a-z0-9.+-]+$/i.test(b.mimeType || "") ? b.mimeType : "audio/wav";
       if (!target || !audioBase64) return sendJson(res, 400, { error: "target_and_audio_required" });
       if (audioBase64.length > 10 * 1024 * 1024) return sendJson(res, 413, { error: "audio_too_large", message: "录音太长，请只读当前这一句。" });
       if (!GEMINI_API_KEY) return sendJson(res, 503, { error: "no_key", fallback: "offline", message: "服务端未配置 GEMINI_API_KEY，可用离线估算。" });
@@ -255,12 +264,15 @@ const server = http.createServer(async (req, res) => {
         "Be specific about sounds (th, r/l, vowels, final consonants, word stress, linking). If the recording is silent or unintelligible, scores should be near 0 and say so in tips."
       ].join("\n");
       const data = await geminiGenerate(GEMINI_MODEL, {
-        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: audioBase64 } }] }],
+        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType, data: audioBase64 } }] }],
         generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
       });
       let parsed;
       try { parsed = JSON.parse(firstText(data)); }
-      catch { return sendJson(res, 502, { error: "bad_model_json", message: "模型返回格式异常，请重试。" }); }
+      catch {
+        const raw = cleanStr(firstText(data) || JSON.stringify(data), 300);
+        return sendJson(res, 502, { error: "bad_model_json", message: `模型返回不是 JSON（模型 ${GEMINI_MODEL}）：${raw}` });
+      }
       const result = {
         source: "gemini",
         transcript: cleanStr(parsed.transcript, 600),

@@ -28,13 +28,13 @@ fs.writeFileSync(path.join(dist, ".nojekyll"), "");
 // Cache-bust asset URLs with a content hash so browsers pick up new
 // CSS/JS immediately instead of serving the 10-minute Pages cache.
 const hash = crypto.createHash("sha256");
-for (const name of ["styles.css", "app.js", "timing.js", "content-data.js"]) {
+for (const name of ["styles.css", "app.js", "timing.js", "wav.js", "content-data.js"]) {
   hash.update(fs.readFileSync(path.join(dist, name)));
 }
 const version = hash.digest("hex").slice(0, 10);
 const indexPath = path.join(dist, "index.html");
 let index = fs.readFileSync(indexPath, "utf8");
-for (const name of ["styles.css", "app.js", "timing.js", "content-data.js"]) {
+for (const name of ["styles.css", "app.js", "timing.js", "wav.js", "content-data.js"]) {
   index = index.split(`"${name}"`).join(`"${name}?v=${version}"`);
 }
 fs.writeFileSync(indexPath, index);
