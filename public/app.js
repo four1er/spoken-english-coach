@@ -27,6 +27,9 @@ const state = {
   dialogues: [], tedCatalog: [], filter: "All",
   dialogue: null, sentenceIdx: 0, playing: false, paused: false,
   rate: 1.0, gap: true, highlight: true, voice: storedVoice,
+  // auto-record-v1: record during the shadowing gap, auto-submit correction.
+  autoRecord: localStorage.getItem("autoRecord") !== "0",
+  micPrimed: false, micDenied: false, recSession: null, offlineTarget: null,
   progress: {}, vocab: [], geminiConfigured: false,
   audio: null, rafId: null, gapTimer: null, estDuration: 0,
   audioSegment: null, audioBoundaries: null, browserSpeech: null, segmentCache: new WeakMap(),
@@ -114,7 +117,8 @@ function renderSentence() {
   const est = window.SpokenTiming.estimateDuration(s.en, state.rate);
   state.estDuration = est;
   $("durationText").textContent = "时长: " + fmt(est);
-  $("feedback").classList.add("hidden");
+  // Feedback stays visible across sentences: it is labeled with the
+  // sentence it belongs to (auto correction returns asynchronously).
   prog().sentenceIdx = state.sentenceIdx; saveProgressSoon();
 }
 function highlightWord(i) {
@@ -130,6 +134,7 @@ function setPlayingUI(mode) { // playing | paused | idle
 }
 
 function stopPlayback() {
+  cancelAutoRecording();
   state.playToken += 1;
   state.playing = false; state.paused = false;
   stopHighlightLoop(); clearTimeout(state.gapTimer);
@@ -383,6 +388,7 @@ async function playCurrent() {
   if (!state.dialogue) return;
   const sentence = state.dialogue.sentences[state.sentenceIdx];
   stopPlayback();
+  primeMicIfNeeded();
   const token = state.playToken;
   state.playing = true; setPlayingUI("playing");
   // Gemini TTS: via backend in server mode, direct from browser (user's own
@@ -500,16 +506,31 @@ function onSentenceEnded() {
   if (!state.playing) { setPlayingUI("idle"); return; }
   const isLast = state.sentenceIdx >= state.dialogue.sentences.length - 1;
   const wait = state.gap ? 7 : 0.6;
+  // Snapshot the sentence being shadowed: correction feedback returns
+  // asynchronously, possibly while the next sentence is already playing.
+  const snapshot = {
+    dialogueId: state.dialogue.id, sentenceIdx: state.sentenceIdx,
+    target: state.dialogue.sentences[state.sentenceIdx].en
+  };
+  const autoRec = state.gap && state.autoRecord && !state.micDenied;
+  if (autoRec) startAutoRecording(snapshot);
   let remain = wait;
   const cd = $("countdown");
   cd.classList.remove("hidden");
-  const tick = () => {
+  const tick = async () => {
     if (!state.playing) { cd.classList.add("hidden"); return; }
-    cd.textContent = isLast
-      ? `${Math.ceil(remain)} 秒后播放下一节对话…（跟读时间）`
-      : state.gap ? `跟读时间 ${Math.ceil(remain)} 秒 — 现在大声跟读这一句` : "下一句…";
+    const recording = autoRec && state.recSession && state.recSession.auto;
+    cd.textContent = recording
+      ? `● 跟读录音中…还剩 ${Math.ceil(remain)} 秒 — 大声跟读这一句，结束自动纠音`
+      : isLast
+        ? `${Math.ceil(remain)} 秒后播放下一节对话…（跟读时间）`
+        : state.gap ? `跟读时间 ${Math.ceil(remain)} 秒 — 现在大声跟读这一句` : "下一句…";
     if (remain <= 0) {
       cd.classList.add("hidden");
+      // Stop recording and submit correction BEFORE the next TTS starts,
+      // so the microphone never captures the synthesized voice.
+      if (autoRec) await finishAutoRecording(true);
+      if (!state.playing || state.paused) return;
       if (isLast) {
         const list = filtered();
         const idx = list.findIndex(d => d.id === state.dialogue.id);
@@ -536,6 +557,7 @@ $("btnPlay").onclick = () => {
     if ("speechSynthesis" in window) speechSynthesis.pause();
     if (state.browserSpeech) state.browserSpeech.pausedAt = performance.now();
     stopHighlightLoop(); clearTimeout(state.gapTimer);
+    cancelAutoRecording();
     $("countdown").classList.add("hidden");
     setPlayingUI("paused");
   } else if (state.playing && state.paused) {
@@ -551,8 +573,8 @@ $("btnPlay").onclick = () => {
     else playCurrent();
   } else playCurrent();
 };
-$("btnPrev").onclick = () => { if (state.sentenceIdx > 0) { state.sentenceIdx--; renderSentence(); if (state.playing) playCurrent(); } };
-$("btnNext").onclick = () => { if (state.sentenceIdx < state.dialogue.sentences.length - 1) { state.sentenceIdx++; renderSentence(); if (state.playing) playCurrent(); } };
+$("btnPrev").onclick = () => { if (state.sentenceIdx > 0) { cancelAutoRecording(); state.sentenceIdx--; renderSentence(); if (state.playing) playCurrent(); } };
+$("btnNext").onclick = () => { if (state.sentenceIdx < state.dialogue.sentences.length - 1) { cancelAutoRecording(); state.sentenceIdx++; renderSentence(); if (state.playing) playCurrent(); } };
 $("btnReplay").onclick = () => playCurrent();
 $("progressBar").oninput = e => {
   const ratio = Number(e.target.value) / 100;
@@ -571,15 +593,25 @@ $("levelSelect").onchange = e => {
 };
 $("dialoguePicker").onclick = () => $("dialogueList").classList.toggle("hidden");
 
-function bindSwitch(id, key) {
-  $(id).onclick = () => {
-    state[key] = !state[key];
+function bindSwitch(id, key, onChange) {
+  const sync = () => {
     $(id).classList.toggle("on", state[key]);
     $(id).setAttribute("aria-checked", String(state[key]));
+  };
+  sync();
+  $(id).onclick = () => {
+    state[key] = !state[key];
+    sync();
     if (key === "highlight" && !state.highlight) clearHighlight();
+    if (onChange) onChange(state[key]);
   };
 }
 bindSwitch("toggleGap", "gap"); bindSwitch("toggleHighlight", "highlight");
+bindSwitch("toggleAutoRecord", "autoRecord", on => {
+  localStorage.setItem("autoRecord", on ? "1" : "0");
+  if (!on) cancelAutoRecording();
+  else primeMicIfNeeded();
+});
 $("rateDown").onclick = () => setRate(state.rate - 0.1);
 $("rateUp").onclick = () => setRate(state.rate + 0.1);
 function setRate(r) {
@@ -715,34 +747,148 @@ $("btnImport").onclick = async () => {
   $("tedModal").classList.add("hidden");
 };
 
-// --- shadowing recording ---
+// --- shadowing recording (auto-record-v1) ---
+// During the 7s shadowing gap recording starts automatically and the
+// correction is submitted when the gap ends, before the next TTS plays.
+function currentSnapshot() {
+  return {
+    dialogueId: state.dialogue.id, sentenceIdx: state.sentenceIdx,
+    target: state.dialogue.sentences[state.sentenceIdx].en
+  };
+}
+function primeMicIfNeeded() {
+  if (!state.autoRecord || !state.gap || state.micPrimed || state.micDenied || state.micPriming) return;
+  if (navigator.userActivation && !navigator.userActivation.isActive) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    state.micDenied = true;
+    showFeedback({ error: "这个浏览器不支持麦克风录音，自动录音纠正已暂停（播放不受影响）。" });
+    return;
+  }
+  state.micPriming = true;
+  navigator.mediaDevices.getUserMedia({ audio: true })
+    .then(stream => { stream.getTracks().forEach(t => t.stop()); state.micPrimed = true; })
+    .catch(() => {
+      state.micDenied = true;
+      showFeedback({ error: "麦克风权限被拒，自动录音纠正已暂停（播放不受影响）。允许权限后点下方「开始录音」可重试。" });
+    })
+    .finally(() => { state.micPriming = false; });
+}
+function setRecordingUI(on) {
+  $("btnRecord").textContent = on ? "■ 停止录音" : (state.recBlob ? "● 重新录音" : "● 开始录音");
+  $("btnRecord").classList.toggle("recording", on);
+  $("recTimer").classList.toggle("hidden", !on);
+}
+async function startRecordingSession(session) {
+  state.recSession = session;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    if (state.recSession === session) state.recSession = null;
+    throw e;
+  }
+  state.micPrimed = true; state.micDenied = false;
+  if (session.cancelled) {
+    stream.getTracks().forEach(t => t.stop());
+    if (state.recSession === session) state.recSession = null;
+    return false;
+  }
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  const chunks = [];
+  session.startedAt = Date.now();
+  session.stopPromise = new Promise(resolve => { session.resolveStop = resolve; });
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+    const duration = (Date.now() - session.startedAt) / 1000;
+    state.recBlob = blob;
+    if (state.recUrl) URL.revokeObjectURL(state.recUrl);
+    state.recUrl = URL.createObjectURL(blob);
+    state.recording = null;
+    if (state.recSession === session) state.recSession = null;
+    clearInterval(state._recT);
+    setRecordingUI(false);
+    $("btnPlayMine").disabled = false; $("btnEvaluate").disabled = false;
+    session.resolveStop();
+    if (session.cancelled || !session.submitOnStop) return;
+    submitAutoCorrection(blob, duration, session.snapshot);
+  };
+  state.recording = rec;
+  rec.start();
+  setRecordingUI(true);
+  const t0 = session.startedAt;
+  $("recTimer").textContent = "00:00";
+  state._recT = setInterval(() => { $("recTimer").textContent = fmt((Date.now() - t0) / 1000); }, 250);
+  return true;
+}
+function startAutoRecording(snapshot) {
+  if (state.recording || state.recSession || state.micDenied) return;
+  const session = { auto: true, snapshot, cancelled: false, submitOnStop: false };
+  startRecordingSession(session).catch(() => {
+    // Permission denied mid-gap: disable auto recording silently until the
+    // user retries via the manual record button. Playback is unaffected.
+    state.micDenied = true;
+    showFeedback({ error: "麦克风权限被拒，自动录音纠正已暂停（播放不受影响）。允许权限后点下方「开始录音」可重试。" }, snapshot);
+  });
+}
+async function finishAutoRecording(submit) {
+  const session = state.recSession;
+  if (!session || !session.auto) return;
+  session.submitOnStop = submit;
+  if (state.recording) {
+    state.recording.stop();
+    await Promise.race([session.stopPromise, new Promise(r => setTimeout(r, 800))]);
+  } else {
+    session.cancelled = true;
+    if (state.recSession === session) state.recSession = null;
+  }
+}
+function cancelAutoRecording() {
+  const session = state.recSession;
+  if (!session || !session.auto) return;
+  session.cancelled = true;
+  session.submitOnStop = false;
+  if (state.recording) state.recording.stop();
+  else if (state.recSession === session) state.recSession = null;
+}
+async function isSilentBlob(blob) {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return false;
+    const ctx = new Ctx();
+    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    let peak = 0;
+    for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+      const data = decoded.getChannelData(ch);
+      for (let i = 0; i < data.length; i += 16) peak = Math.max(peak, Math.abs(data[i]));
+    }
+    ctx.close();
+    return peak < 0.008;
+  } catch { return false; }
+}
+async function submitAutoCorrection(blob, duration, snapshot) {
+  if (duration < 0.8 || blob.size < 1000 || await isSilentBlob(blob)) {
+    showFeedback({ error: "录音太短或没听到声音，这句没纠音。下次跟读时靠近麦克风、大声读完整句。" }, snapshot);
+    return;
+  }
+  evaluateRecording(blob, snapshot);
+}
 $("btnRecord").onclick = async () => {
-  if (state.recording) { state.recording.stop(); return; }
+  if (state.recording) {
+    // Stopping an auto recording early submits its correction right away.
+    if (state.recSession && state.recSession.auto) finishAutoRecording(true);
+    else state.recording.stop();
+    return;
+  }
+  if (state.recSession) return; // auto recording still starting
+  state.micDenied = false; // manual click is the retry after a denial
   stopPlayback();
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
-    const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-    const chunks = [];
-    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-    rec.onstop = () => {
-      stream.getTracks().forEach(t => t.stop());
-      state.recBlob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
-      if (state.recUrl) URL.revokeObjectURL(state.recUrl);
-      state.recUrl = URL.createObjectURL(state.recBlob);
-      state.recording = null;
-      $("btnRecord").textContent = "● 重新录音"; $("btnRecord").classList.remove("recording");
-      $("recTimer").classList.add("hidden");
-      $("btnPlayMine").disabled = false; $("btnEvaluate").disabled = false;
-      clearInterval(state._recT);
-    };
-    state.recording = rec;
-    rec.start();
-    $("btnRecord").textContent = "■ 停止录音"; $("btnRecord").classList.add("recording");
-    $("recTimer").classList.remove("hidden");
-    const t0 = Date.now();
-    state._recT = setInterval(() => { $("recTimer").textContent = fmt((Date.now() - t0) / 1000); }, 250);
+    await startRecordingSession({ auto: false, snapshot: currentSnapshot(), cancelled: false, submitOnStop: false });
   } catch {
+    state.micDenied = true;
     showFeedback({ error: "无法使用麦克风：请在浏览器地址栏允许麦克风权限后重试（录音功能需要 https 或 localhost）。" });
   }
 };
@@ -755,39 +901,46 @@ function blobToBase64(blob) {
     r.onerror = reject; r.readAsDataURL(blob);
   });
 }
-$("btnEvaluate").onclick = async () => {
-  if (!state.recBlob) return;
-  const target = state.dialogue.sentences[state.sentenceIdx].en;
-  $("btnEvaluate").disabled = true; $("btnEvaluate").textContent = "AI 听音中…";
+async function evaluateRecording(blob, snapshot) {
+  const target = snapshot.target;
+  showFeedback({ pending: true }, snapshot);
   try {
-    const audioBase64 = await blobToBase64(state.recBlob);
-    const mimeType = (state.recBlob.type || "audio/webm").split(";")[0];
+    const audioBase64 = await blobToBase64(blob);
+    const mimeType = (blob.type || "audio/webm").split(";")[0];
     if (state.staticMode) {
       if (!state.geminiKey) {
-        showFeedback({ error: "还没填 Gemini key（右上角「设置」里填，只存本浏览器），暂时不能 AI 纠音。可以先用下面的离线估算（浏览器语音识别再读一遍）。" });
+        state.offlineTarget = snapshot;
         $("btnOffline").classList.remove("hidden");
+        showFeedback({ error: "还没填 Gemini key（右上角「设置」里填，只存本浏览器），暂时不能 AI 纠音。可以点下方「离线估算」再读一遍（离线估算，只能看漏词/错词）。" }, snapshot);
       } else {
         const data = await geminiEvaluateDirect(target, audioBase64, mimeType);
-        showFeedback(data); recordScore(data.overall);
+        showFeedback(data, snapshot); recordScoreFor(snapshot, data.overall);
       }
     } else {
       const { ok, status, data } = await api("/api/evaluate", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target, audioBase64, mimeType })
       });
-      if (ok) { showFeedback(data); recordScore(data.overall); }
+      if (ok) { showFeedback(data, snapshot); recordScoreFor(snapshot, data.overall); }
       else if (status === 503 && data.error === "no_key") {
-        showFeedback({ error: "服务端还没配置 GEMINI_API_KEY，暂时不能 AI 纠音。可以先用下面的离线估算（浏览器语音识别再读一遍）。" });
+        state.offlineTarget = snapshot;
         $("btnOffline").classList.remove("hidden");
-      } else showFeedback({ error: data.message || "纠音失败，请重试。" });
+        showFeedback({ error: "服务端还没配置 GEMINI_API_KEY，暂时不能 AI 纠音。可以点下方「离线估算」再读一遍（离线估算，只能看漏词/错词）。" }, snapshot);
+      } else showFeedback({ error: data.message || "纠音失败，请重试。" }, snapshot);
     }
-  } catch (e) { showFeedback({ error: "纠音失败：" + (e && e.message ? e.message : "网络错误") }); }
+  } catch (e) { showFeedback({ error: "纠音失败：" + (e && e.message ? e.message : "网络错误") }, snapshot); }
+}
+$("btnEvaluate").onclick = async () => {
+  if (!state.recBlob) return;
+  $("btnEvaluate").disabled = true; $("btnEvaluate").textContent = "AI 听音中…";
+  await evaluateRecording(state.recBlob, currentSnapshot());
   $("btnEvaluate").disabled = false; $("btnEvaluate").textContent = "AI 纠音";
 };
-function recordScore(score) {
-  const p = prog();
-  p.scores.push({ sentenceIdx: state.sentenceIdx, score, time: new Date().toISOString() });
-  if (!p.completed.includes(state.sentenceIdx)) p.completed.push(state.sentenceIdx);
+function recordScoreFor(snapshot, score) {
+  const p = state.progress[snapshot.dialogueId] ||
+    (state.progress[snapshot.dialogueId] = { sentenceIdx: 0, completed: [], scores: [] });
+  p.scores.push({ sentenceIdx: snapshot.sentenceIdx, score, time: new Date().toISOString() });
+  if (!p.completed.includes(snapshot.sentenceIdx)) p.completed.push(snapshot.sentenceIdx);
   saveProgressSoon(); renderList();
 }
 
@@ -795,14 +948,15 @@ function recordScore(score) {
 $("btnOffline").onclick = () => {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { showFeedback({ error: "这个浏览器不支持语音识别离线估算（可用 Chrome）。配置 Gemini 后可直接 AI 纠音。" }); return; }
-  const target = state.dialogue.sentences[state.sentenceIdx].en;
+  const snapshot = state.offlineTarget || currentSnapshot();
+  stopPlayback();
   const rec = new SR(); rec.lang = "en-US"; rec.interimResults = false;
   $("btnOffline").textContent = "正在听…请读出这一句";
   rec.onresult = e => {
     const heard = e.results[0][0].transcript;
-    showFeedback(offlineScore(target, heard));
+    showFeedback(offlineScore(snapshot.target, heard), snapshot);
   };
-  rec.onerror = () => showFeedback({ error: "离线识别失败，请再试一次或检查麦克风权限。" });
+  rec.onerror = () => showFeedback({ error: "离线识别失败，请再试一次或检查麦克风权限。" }, snapshot);
   rec.onend = () => { $("btnOffline").textContent = "离线估算（再读一遍）"; };
   rec.start();
 };
@@ -825,17 +979,24 @@ function offlineScore(target, heard) {
   };
 }
 
-function showFeedback(f) {
+function showFeedback(f, snapshot) {
   const details = $("shadowDetails");
   if (details) details.open = true;
   const box = $("feedback");
   box.classList.remove("hidden");
-  if (f.error) { box.innerHTML = `<p class="issue" style="color:#b91c1c">${escapeHtml(f.error)}</p>`; return; }
+  const header = snapshot
+    ? `<p class="note">纠音 · 第 ${snapshot.sentenceIdx + 1} 句：${escapeHtml(snapshot.target)}</p>` : "";
+  if (f.pending) { box.innerHTML = header + `<p class="note">AI 听音纠正中…</p>`; return; }
+  if (f.error) { box.innerHTML = header + `<p class="issue" style="color:#b91c1c">${escapeHtml(f.error)}</p>`; return; }
+  // Only mark problem words when the feedback belongs to the sentence on
+  // screen; auto correction may return while the next sentence plays.
+  const onScreen = !snapshot || (state.dialogue && snapshot.dialogueId === state.dialogue.id &&
+    snapshot.sentenceIdx === state.sentenceIdx);
   state.problemWords = new Set((f.issues || []).map(i => norm(i.word)));
-  document.querySelectorAll(".sentence-en .w").forEach(el => {
+  if (onScreen) document.querySelectorAll(".sentence-en .w").forEach(el => {
     el.classList.toggle("problem", state.problemWords.has(norm(el.dataset.word)));
   });
-  box.innerHTML = `
+  box.innerHTML = header + `
     <div class="score-row">
       <div class="score"><b>${f.overall}</b><span>总分${f.source === "offline" ? "（离线估算）" : "（Gemini）"}</span></div>
       <div class="score"><b>${f.accuracy}</b><span>准确度</span></div>
