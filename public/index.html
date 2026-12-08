@@ -12,7 +12,7 @@
 <header class="topbar">
   <div class="brand">
     <div class="logo" aria-hidden="true">◉</div>
-    <div><div class="brand-name">口语电台</div><div class="brand-sub">标准美式发音 · Spoken Coach</div></div>
+    <div><div class="brand-name">口语电台</div><div class="brand-sub">标准美式发音</div></div>
   </div>
   <nav class="top-actions">
     <button class="pill" id="btnVocab">单词学习记录</button>
@@ -24,11 +24,11 @@
 <main class="card" id="playerCard">
   <div class="settings-row">
     <label class="switch-wrap" title="开启句子播放间隔">
-      <span class="switch-label"><strong>7秒</strong><small>开启句子播放间隔</small></span>
+      <span class="switch-label"><strong>7秒</strong></span>
       <button class="switch on" id="toggleGap" role="switch" aria-checked="true" aria-label="7秒跟读间隔"><span></span></button>
     </label>
     <label class="switch-wrap" title="播放时高亮单词">
-      <span class="switch-label"><strong>高亮</strong><small>播放时高亮单词</small></span>
+      <span class="switch-label"><strong>高亮</strong></span>
       <button class="switch on" id="toggleHighlight" role="switch" aria-checked="true" aria-label="逐词高亮"><span></span></button>
     </label>
     <div class="rate-wrap">
@@ -77,23 +77,23 @@
     <input type="range" id="progressBar" min="0" max="100" value="0" aria-label="进度">
     <span id="durationText">时长: 00:00</span>
   </div>
-  <div class="sentence-meta"><span id="sentenceMeta"></span><span class="tts-source" id="ttsSource">朗读来源：—</span><button class="link-btn" id="btnReplay">↻ 重播本句</button></div>
+  <div class="sentence-meta"><span id="sentenceMeta"></span><span class="tts-source" id="ttsSource">朗读来源：—</span><button class="link-btn" id="btnReplay" title="重播本句" aria-label="重播本句">↻</button></div>
 
-  <section class="shadow">
-    <h2>跟读纠音</h2>
-    <p class="shadow-hint">先听原句，再录下你的跟读。配置 Gemini 后由 AI 逐词纠正发音；未配置时可用浏览器识别做离线估算。</p>
-    <div class="shadow-actions">
-      <button class="action-btn record" id="btnRecord">● 开始录音</button>
-      <span class="rec-timer hidden" id="recTimer">00:00</span>
-      <button class="action-btn" id="btnPlayMine" disabled>▶ 我的录音</button>
-      <button class="action-btn primary" id="btnEvaluate" disabled>AI 纠音</button>
-      <button class="action-btn hidden" id="btnOffline">离线估算（再读一遍）</button>
-    </div>
-    <div class="feedback hidden" id="feedback"></div>
-  </section>
 </main>
 
-<footer>© 2026 口语电台 · 个人非商业学习使用 · TED 内容归 TED 及演讲者所有，导入内容仅存本地并保留出处链接</footer>
+<details class="shadow-panel" id="shadowDetails">
+  <summary>跟读纠音</summary>
+  <div class="shadow-actions">
+    <button class="action-btn record" id="btnRecord">● 开始录音</button>
+    <span class="rec-timer hidden" id="recTimer">00:00</span>
+    <button class="action-btn" id="btnPlayMine" disabled>▶ 我的录音</button>
+    <button class="action-btn primary" id="btnEvaluate" disabled>AI 纠音</button>
+    <button class="action-btn hidden" id="btnOffline">离线估算（再读一遍）</button>
+  </div>
+  <div class="feedback hidden" id="feedback"></div>
+</details>
+
+<footer>口语电台 · 个人非商业学习 · TED 内容归 TED 及演讲者所有</footer>
 
 <div class="modal hidden" id="vocabModal">
   <div class="modal-box">
@@ -151,6 +151,7 @@
   </div>
 </div>
 
+<script src="timing.js"></script>
 <script src="content-data.js"></script>
 <script src="app.js"></script>
 </body>

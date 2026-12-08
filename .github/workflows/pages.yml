@@ -34,6 +34,9 @@ jobs:
           node --check server.js
           node --check content.js
           node --check public/app.js
+          node --check public/timing.js
+          node --check scripts/test-timing.js
+          node scripts/test-timing.js
           node --check scripts/build-static.js
 
       - name: Build static site
@@ -44,6 +47,8 @@ jobs:
           test -f dist/index.html
           test -f dist/content-data.js
           test -f dist/app.js
+          test -f dist/timing.js
+          grep -q "highlight-sync-v3" dist/app.js
           grep -q "口语电台" dist/index.html
           grep -q "__STATIC_MODE__=true" dist/content-data.js
           # No key-like strings may ever ship in the static build.

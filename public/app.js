@@ -25,7 +25,8 @@ const state = {
   dialogue: null, sentenceIdx: 0, playing: false, paused: false,
   rate: 1.0, gap: true, highlight: true, voice: storedVoice,
   progress: {}, vocab: [], geminiConfigured: false,
-  audio: null, highlightTimer: null, gapTimer: null, startedAt: 0, estDuration: 0,
+  audio: null, rafId: null, gapTimer: null, estDuration: 0,
+  audioSegment: null, browserSpeech: null, segmentCache: new WeakMap(),
   recording: null, recBlob: null, recUrl: null, problemWords: new Set(), selectedWord: "",
   staticMode: Boolean(window.__STATIC_MODE__),
   geminiKey: localStorage.getItem("geminiKey") || "",
@@ -107,7 +108,7 @@ function renderSentence() {
   $("btnNext").disabled = state.sentenceIdx >= state.dialogue.sentences.length - 1;
   $("progressBar").value = 0;
   $("progressText").textContent = "进度: 00:00";
-  const est = Math.max(2, wordsOf(s.en).length / (2.4 * state.rate));
+  const est = window.SpokenTiming.estimateDuration(s.en, state.rate);
   state.estDuration = est;
   $("durationText").textContent = "时长: " + fmt(est);
   $("feedback").classList.add("hidden");
@@ -128,25 +129,82 @@ function setPlayingUI(mode) { // playing | paused | idle
 function stopPlayback() {
   state.playToken += 1;
   state.playing = false; state.paused = false;
-  clearInterval(state.highlightTimer); clearTimeout(state.gapTimer);
+  stopHighlightLoop(); clearTimeout(state.gapTimer);
+  state.audioSegment = null; state.browserSpeech = null;
   if (state.audio) { state.audio.pause(); state.audio = null; }
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   $("countdown").classList.add("hidden");
   clearHighlight(); setPlayingUI("idle");
 }
 
-function startHighlight(durationSec) {
-  clearInterval(state.highlightTimer);
-  const total = wordsOf(state.dialogue.sentences[state.sentenceIdx].en).length;
-  state.startedAt = Date.now();
-  state.highlightTimer = setInterval(() => {
-    const elapsed = (Date.now() - state.startedAt) / 1000;
-    const ratio = Math.min(1, elapsed / Math.max(0.5, durationSec));
-    highlightWord(Math.min(total - 1, Math.floor(ratio * total)));
-    $("progressBar").value = Math.round(ratio * 100);
-    $("progressText").textContent = "进度: " + fmt(Math.min(elapsed, durationSec));
-    $("durationText").textContent = "时长: " + fmt(durationSec);
-  }, 120);
+// --- highlight sync (highlight-sync-v3) ---
+// Driven by actual playback position, mapped onto the silence-trimmed
+// speech segment with weighted word timing (public/timing.js). No
+// wall-clock guessing, no double-division by rate: audio.currentTime is
+// already real time at whatever playbackRate is set.
+const Timing = window.SpokenTiming;
+function currentBoundaries() {
+  return Timing.wordBoundaries(state.dialogue.sentences[state.sentenceIdx].en);
+}
+function stopHighlightLoop() {
+  if (state.rafId !== null) cancelAnimationFrame(state.rafId);
+  state.rafId = null;
+}
+function setProgressUI(ratio, elapsedSec, durationSec) {
+  $("progressBar").value = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
+  $("progressText").textContent = "进度: " + fmt(Math.max(0, elapsedSec));
+  $("durationText").textContent = "时长: " + fmt(Math.max(0, durationSec));
+}
+function highlightAtRatio(boundaries, ratio) {
+  highlightWord(Timing.wordIndexAtRatio(boundaries, ratio));
+}
+function startAudioHighlight(audio, segment, token) {
+  stopHighlightLoop();
+  const boundaries = currentBoundaries();
+  const segStart = segment ? segment.start : 0;
+  const segEnd = segment ? segment.end : (audio.duration || state.estDuration);
+  const segDur = Math.max(0.1, segEnd - segStart);
+  const step = () => {
+    if (token !== state.playToken || state.audio !== audio || audio.paused || audio.ended) { state.rafId = null; return; }
+    const ratio = Timing.segmentRatio(audio.currentTime, segment, audio.duration);
+    highlightAtRatio(boundaries, ratio);
+    setProgressUI(ratio, Math.max(0, audio.currentTime - segStart) / state.rate, segDur / state.rate);
+    state.rafId = requestAnimationFrame(step);
+  };
+  state.rafId = requestAnimationFrame(step);
+}
+function startBrowserHighlight(session) {
+  stopHighlightLoop();
+  const step = () => {
+    if (state.browserSpeech !== session || !state.playing || state.paused || session.startedAt === null) { state.rafId = null; return; }
+    const elapsed = (performance.now() - session.startedAt - session.accumulatedPause) / 1000;
+    const ratio = Math.max(0, Math.min(1, elapsed / session.estDuration));
+    if (performance.now() - session.boundaryAt > 1200) highlightAtRatio(session.boundaries, ratio);
+    setProgressUI(ratio, Math.min(elapsed, session.estDuration), session.estDuration);
+    state.rafId = requestAnimationFrame(step);
+  };
+  state.rafId = requestAnimationFrame(step);
+}
+let sharedAudioCtx = null;
+async function decodeSpeechSegment(blob) {
+  if (state.segmentCache.has(blob)) return state.segmentCache.get(blob);
+  const job = (async () => {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      sharedAudioCtx = sharedAudioCtx || new Ctx();
+      const buffer = await blob.arrayBuffer();
+      const decoded = await sharedAudioCtx.decodeAudioData(buffer.slice(0));
+      const mono = new Float32Array(decoded.length);
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        const data = decoded.getChannelData(ch);
+        for (let i = 0; i < decoded.length; i++) mono[i] += data[i] / decoded.numberOfChannels;
+      }
+      return Timing.analyzeSpeechSegment(mono, decoded.sampleRate);
+    } catch { return null; }
+  })();
+  state.segmentCache.set(blob, job);
+  return job;
 }
 
 // --- direct Gemini calls (static/Pages mode, user's own key) ---
@@ -308,16 +366,25 @@ async function playCurrent() {
         ? await fetchGeminiAudioDirect(sentence.en)
         : await fetchGeminiAudioServer(sentence.en);
       if (!state.playing || token !== state.playToken) return;
+      const segment = await decodeSpeechSegment(blob);
+      if (!state.playing || token !== state.playToken) return;
       const audio = new Audio(URL.createObjectURL(blob));
       audio.preservesPitch = true;
       audio.webkitPreservesPitch = true;
       audio.playbackRate = state.rate;
       state.audio = audio;
+      state.audioSegment = segment;
       setTtsSource(`Gemini · ${state.voice} · ${model}`);
-      audio.onloadedmetadata = () => startHighlight(audio.duration / state.rate || state.estDuration);
+      audio.onloadedmetadata = () => {
+        const segDur = segment ? segment.end - segment.start : (audio.duration || state.estDuration);
+        setProgressUI(0, 0, segDur / state.rate);
+      };
+      audio.onplaying = () => startAudioHighlight(audio, segment, token);
+      audio.onpause = () => stopHighlightLoop();
       audio.onended = () => onSentenceEnded();
       audio.onerror = () => { if (token === state.playToken) speakWithBrowser(sentence.en, token, "音频播放失败"); };
       await audio.play();
+      if (token === state.playToken && !audio.paused) startAudioHighlight(audio, segment, token);
       prefetchNextSentence();
       return;
     } catch (e) {
@@ -367,21 +434,34 @@ async function speakWithBrowser(text, token, reason) {
   const voice = pickBrowserVoice();
   if (voice) u.voice = voice;
   setTtsSource(`浏览器语音${voice ? " · " + voice.name : ""}${reason ? `（Gemini 未用上：${reason}）` : ""}`, Boolean(reason));
-  const est = Math.max(1.6, wordsOf(text).length / (2.4 * state.rate * 0.95));
-  startHighlight(est);
+  const session = {
+    text, token, boundaries: Timing.wordBoundaries(text),
+    estDuration: Timing.estimateDuration(text, state.rate * 0.95),
+    startedAt: null, speakCalledAt: performance.now(),
+    accumulatedPause: 0, pausedAt: null, boundaryAt: 0
+  };
+  state.browserSpeech = session;
+  const begin = (at) => {
+    if (state.browserSpeech !== session || session.startedAt !== null) return;
+    session.startedAt = at;
+    startBrowserHighlight(session);
+  };
+  u.onstart = () => begin(performance.now());
   u.onboundary = e => {
     if (typeof e.charIndex === "number") {
-      const before = text.slice(0, e.charIndex).trim();
-      highlightWord(before ? before.split(/\s+/).length - 1 : 0);
+      session.boundaryAt = performance.now();
+      highlightWord(Timing.wordIndexAtCharIndex(session.boundaries, e.charIndex));
     }
   };
-  u.onend = () => { if (state.playing && !state.paused) onSentenceEnded(); };
-  u.onerror = () => { if (state.playing && !state.paused) onSentenceEnded(); };
+  u.onend = () => { if (state.browserSpeech === session) state.browserSpeech = null; if (state.playing && !state.paused) onSentenceEnded(); };
+  u.onerror = () => { if (state.browserSpeech === session) state.browserSpeech = null; if (state.playing && !state.paused) onSentenceEnded(); };
   speechSynthesis.speak(u);
+  setTimeout(() => { if (speechSynthesis.speaking || speechSynthesis.pending) begin(session.speakCalledAt); }, 350);
 }
 
 function onSentenceEnded() {
-  clearInterval(state.highlightTimer); clearHighlight();
+  stopHighlightLoop(); clearHighlight();
+  state.browserSpeech = null;
   $("progressBar").value = 100;
   const p = prog();
   if (!p.completed.includes(state.sentenceIdx)) p.completed.push(state.sentenceIdx);
@@ -423,13 +503,20 @@ $("btnPlay").onclick = () => {
     state.paused = true;
     if (state.audio) state.audio.pause();
     if ("speechSynthesis" in window) speechSynthesis.pause();
-    clearInterval(state.highlightTimer); clearTimeout(state.gapTimer);
+    if (state.browserSpeech) state.browserSpeech.pausedAt = performance.now();
+    stopHighlightLoop(); clearTimeout(state.gapTimer);
     $("countdown").classList.add("hidden");
     setPlayingUI("paused");
   } else if (state.playing && state.paused) {
     state.paused = false; setPlayingUI("playing");
-    if (state.audio) { state.audio.play(); startHighlight(state.audio.duration / state.rate || state.estDuration); }
-    else if ("speechSynthesis" in window && speechSynthesis.paused) speechSynthesis.resume();
+    if (state.audio) state.audio.play();
+    else if ("speechSynthesis" in window && speechSynthesis.paused && state.browserSpeech) {
+      const session = state.browserSpeech;
+      if (session.pausedAt !== null) session.accumulatedPause += performance.now() - session.pausedAt;
+      session.pausedAt = null;
+      speechSynthesis.resume();
+      if (session.startedAt !== null) startBrowserHighlight(session);
+    }
     else playCurrent();
   } else playCurrent();
 };
@@ -437,11 +524,12 @@ $("btnPrev").onclick = () => { if (state.sentenceIdx > 0) { state.sentenceIdx--;
 $("btnNext").onclick = () => { if (state.sentenceIdx < state.dialogue.sentences.length - 1) { state.sentenceIdx++; renderSentence(); if (state.playing) playCurrent(); } };
 $("btnReplay").onclick = () => playCurrent();
 $("progressBar").oninput = e => {
-  // Sentence-level seek: jump highlight position; restart playback near that word for browser voice.
   const ratio = Number(e.target.value) / 100;
-  const total = wordsOf(state.dialogue.sentences[state.sentenceIdx].en).length;
-  highlightWord(Math.min(total - 1, Math.floor(ratio * total)));
-  if (state.audio && state.audio.duration) state.audio.currentTime = ratio * state.audio.duration;
+  highlightAtRatio(currentBoundaries(), ratio);
+  if (state.audio && state.audio.duration) {
+    const seg = state.audioSegment;
+    state.audio.currentTime = seg ? seg.start + ratio * (seg.end - seg.start) : ratio * state.audio.duration;
+  }
 };
 $("levelSelect").onchange = e => {
   state.filter = e.target.value;
@@ -707,6 +795,8 @@ function offlineScore(target, heard) {
 }
 
 function showFeedback(f) {
+  const details = $("shadowDetails");
+  if (details) details.open = true;
   const box = $("feedback");
   box.classList.remove("hidden");
   if (f.error) { box.innerHTML = `<p class="issue" style="color:#b91c1c">${escapeHtml(f.error)}</p>`; return; }

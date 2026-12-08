@@ -9,7 +9,8 @@
 ## 功能
 
 - **电台播放**：所有标签 / Easy / Medium / Hard 筛选，对话列表（橙色 D 编号徽标），
-  当前句大号英文 + 绿色中文，逐词蓝色高亮，均衡器动画，上一句/下一句，进度条，
+  当前句大号英文 + 绿色中文，逐词蓝色高亮（按实际播放位置驱动，扣掉 TTS 首尾静音、
+  按音节/词长/标点停顿加权对齐；Gemini TTS 不提供强制对齐，这是近似同步），均衡器动画，上一句/下一句，进度条，
   速率 0.5x–2.0x（0.1 步进），7 秒句间跟读间隔开关，高亮开关，播完自动下一节。
 - **朗读声音**：配置 Gemini 后用 Gemini TTS（默认 `gemini-3.8-flash-tts` + 温暖音色
   `Sulafat`，带自然美式口语 style 方向；服务端版生成并缓存到本地 `data/audio-cache/`，
@@ -98,7 +99,7 @@ TED 演讲内容为 **CC BY-NC-ND**：非商业、需署名、不得改编，逐
 ```
 server.js        零依赖 Node 服务端：静态文件、进度/生词/TED 导入存储、Gemini TTS 与纠音代理
 content.js       原创对话库 + TED 目录元数据（无逐字稿）
-public/          前端（index.html / styles.css / app.js），服务端版与静态版共用
+public/          前端（index.html / styles.css / app.js / timing.js 高亮同步），服务端版与静态版共用
 scripts/build-static.js  生成 GitHub Pages 静态版 dist/（数据由 content.js 内嵌）
 .github/workflows/pages.yml  CI：检查 → 构建静态版 → 部署 GitHub Pages
 data/            本地数据与音频缓存（gitignore，不提交）
