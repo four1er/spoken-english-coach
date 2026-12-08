@@ -1,14 +1,17 @@
 "use strict";
 const $ = id => document.getElementById(id);
-// --- TTS quality defaults (tts-style-v2) ---
+// --- TTS defaults (tts-interactions-v3) ---
+// Per Google docs, gemini-3.8-*-tts uses the Interactions API (not
+// generateContent); older supported TTS models use generateContent.
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
-const OLD_DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts";
-const TTS_FALLBACK_MODELS = ["gemini-2.5-flash-tts", OLD_DEFAULT_TTS_MODEL];
-const TTS_STYLE = "clear, natural standard American English, relaxed conversational pace, natural intonation";
-const TTS_STYLE_VERSION = "tts-style-v2";
-// Migrate the old stored default model to the current flagship TTS model.
+const SUPPORTED_TTS_MODELS = [DEFAULT_TTS_MODEL, "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
+const TTS_FALLBACK_MODELS = SUPPORTED_TTS_MODELS.slice(1);
+// Docs recommend a short style; long instructions cause drift.
+const TTS_STYLE = "natural American English, casual and clear";
+const TTS_STYLE_VERSION = "tts-interactions-v3";
+// Migrate any stored old/unsupported model name to the current default.
 let storedTtsModel = localStorage.getItem("geminiTtsModel") || "";
-if (storedTtsModel === OLD_DEFAULT_TTS_MODEL) {
+if (storedTtsModel && !SUPPORTED_TTS_MODELS.includes(storedTtsModel)) {
   storedTtsModel = DEFAULT_TTS_MODEL;
   localStorage.setItem("geminiTtsModel", storedTtsModel);
 }
@@ -26,7 +29,7 @@ const state = {
   rate: 1.0, gap: true, highlight: true, voice: storedVoice,
   progress: {}, vocab: [], geminiConfigured: false,
   audio: null, rafId: null, gapTimer: null, estDuration: 0,
-  audioSegment: null, browserSpeech: null, segmentCache: new WeakMap(),
+  audioSegment: null, audioBoundaries: null, browserSpeech: null, segmentCache: new WeakMap(),
   recording: null, recBlob: null, recUrl: null, problemWords: new Set(), selectedWord: "",
   staticMode: Boolean(window.__STATIC_MODE__),
   geminiKey: localStorage.getItem("geminiKey") || "",
@@ -130,21 +133,21 @@ function stopPlayback() {
   state.playToken += 1;
   state.playing = false; state.paused = false;
   stopHighlightLoop(); clearTimeout(state.gapTimer);
-  state.audioSegment = null; state.browserSpeech = null;
+  state.audioSegment = null; state.audioBoundaries = null; state.browserSpeech = null;
   if (state.audio) { state.audio.pause(); state.audio = null; }
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   $("countdown").classList.add("hidden");
   clearHighlight(); setPlayingUI("idle");
 }
 
-// --- highlight sync (highlight-sync-v3) ---
+// --- highlight sync (highlight-sync-v4: + pause anchoring) ---
 // Driven by actual playback position, mapped onto the silence-trimmed
 // speech segment with weighted word timing (public/timing.js). No
 // wall-clock guessing, no double-division by rate: audio.currentTime is
 // already real time at whatever playbackRate is set.
 const Timing = window.SpokenTiming;
 function currentBoundaries() {
-  return Timing.wordBoundaries(state.dialogue.sentences[state.sentenceIdx].en);
+  return state.audioBoundaries || Timing.wordBoundaries(state.dialogue.sentences[state.sentenceIdx].en);
 }
 function stopHighlightLoop() {
   if (state.rafId !== null) cancelAnimationFrame(state.rafId);
@@ -235,17 +238,30 @@ function setTtsSource(text, isError) {
   el.textContent = "朗读来源：" + text;
   el.classList.toggle("tts-error", Boolean(isError));
 }
-function isStructuredTtsModel(model) {
-  // Gemini 3.8+ TTS: text is a verbatim transcript, delivery goes in
-  // speechMetadata.style. Older models take a style prefix in the text.
-  return /gemini-3\.8|gemini-[4-9]\./.test(String(model || ""));
+function isInteractionsTtsModel(model) {
+  return /^gemini-3\.8.*-tts/.test(String(model || ""));
 }
-function buildTtsPayload(model, text, voice) {
-  const part = isStructuredTtsModel(model)
-    ? { text, speechMetadata: { style: TTS_STYLE } }
-    : { text: `Say in clear, natural standard American English at a relaxed pace: ${text}` };
+async function geminiInteractions(payload) {
+  const r = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": state.geminiKey },
+    body: JSON.stringify(payload)
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((data && data.error && data.error.message) || `Gemini HTTP ${r.status}`);
+  return data;
+}
+function buildInteractionsTtsPayload(model, text, voice) {
   return {
-    contents: [{ role: "user", parts: [part] }],
+    model,
+    input: [{ type: "user_input", content: [{ type: "text", text, annotations: [{ type: "speech_metadata", style: TTS_STYLE }] }] }],
+    response_format: { type: "audio" },
+    generation_config: { speech_config: [{ voice }] }
+  };
+}
+function buildLegacyTtsPayload(text, voice) {
+  return {
+    contents: [{ role: "user", parts: [{ text: `Say naturally in American English: ${text}` }] }],
     generationConfig: {
       responseModalities: ["AUDIO"],
       speechConfig: {
@@ -256,7 +272,21 @@ function buildTtsPayload(model, text, voice) {
   };
 }
 async function geminiTtsDirect(text, model) {
-  const data = await geminiDirect(model, buildTtsPayload(model, text, state.voice));
+  if (isInteractionsTtsModel(model)) {
+    const data = await geminiInteractions(buildInteractionsTtsPayload(model, text, state.voice));
+    let audio = null;
+    for (const step of data?.steps || []) {
+      if (step.type !== "model_output") continue;
+      audio = (step.content || []).find(c => c.type === "audio" && c.data) || audio;
+    }
+    if (!audio) throw new Error("Gemini TTS 未返回音频");
+    const raw = Uint8Array.from(atob(audio.data), c => c.charCodeAt(0));
+    const mime = audio.mime_type || audio.mimeType || "";
+    if (/wav/i.test(mime) || !mime) return new Blob([raw], { type: "audio/wav" });
+    const rateMatch = mime.match(/rate=(\d+)/);
+    return pcmToWavBlob(raw, rateMatch ? Number(rateMatch[1]) : 24000);
+  }
+  const data = await geminiDirect(model, buildLegacyTtsPayload(text, state.voice));
   const part = (data?.candidates?.[0]?.content?.parts || []).find(x => x.inlineData && x.inlineData.data);
   if (!part) throw new Error("Gemini TTS 未返回音频");
   const raw = Uint8Array.from(atob(part.inlineData.data), c => c.charCodeAt(0));
@@ -374,6 +404,7 @@ async function playCurrent() {
       audio.playbackRate = state.rate;
       state.audio = audio;
       state.audioSegment = segment;
+      state.audioBoundaries = Timing.anchoredWordBoundaries(sentence.en, segment);
       setTtsSource(`Gemini · ${state.voice} · ${model}`);
       audio.onloadedmetadata = () => {
         const segDur = segment ? segment.end - segment.start : (audio.duration || state.estDuration);
@@ -394,7 +425,7 @@ async function playCurrent() {
       return;
     }
   }
-  speakWithBrowser(sentence.en, token, state.staticMode ? "未填 Gemini key" : "");
+  speakWithBrowser(sentence.en, token, state.staticMode ? "未填 Gemini key，去设置填 key 才能用 AI 朗读" : "");
 }
 
 function browserVoiceScore(v) {
@@ -623,7 +654,7 @@ function refreshKeySettings() {
 $("btnSaveKey").onclick = () => {
   state.geminiKey = $("geminiKeyInput").value.trim();
   state.geminiModel = $("geminiModelInput").value.trim() || "gemini-flash-latest";
-  state.geminiTtsModel = $("geminiTtsModelInput").value.trim() || DEFAULT_TTS_MODEL;
+  state.geminiTtsModel = SUPPORTED_TTS_MODELS.includes($("geminiTtsModelInput").value.trim()) ? $("geminiTtsModelInput").value.trim() : DEFAULT_TTS_MODEL;
   state.ttsModelFailures = {};
   localStorage.setItem("geminiKey", state.geminiKey);
   localStorage.setItem("geminiModel", state.geminiModel);

@@ -54,4 +54,41 @@ assert.ok(T.analyzeSpeechSegment(quiet, sr), "quiet speech detected");
 assert.strictEqual(T.analyzeSpeechSegment(new Float32Array(sr), sr), null);
 assert.strictEqual(T.analyzeSpeechSegment(null, sr), null);
 
+// Pause anchoring: three speech bursts separated by real silence gaps.
+// Text phrases: "Hello there," | "my friend." | "How are you today?"
+const burst = new Float32Array(Math.round(4.6 * sr));
+for (const [from, to] of [[0.3, 1.3], [1.7, 2.7], [3.2, 4.2]]) {
+  for (let i = Math.round(from * sr); i < Math.round(to * sr); i++) {
+    burst[i] = 0.4 * Math.sin((2 * Math.PI * 200 * i) / sr);
+  }
+}
+const burstSeg = T.analyzeSpeechSegment(burst, sr);
+assert.ok(burstSeg && burstSeg.pauses.length === 2, `two pauses detected, got ${burstSeg && burstSeg.pauses.length}`);
+assert.ok(Math.abs(burstSeg.pauses[0].center - 1.5) < 0.06, "first pause center ~1.5");
+assert.ok(Math.abs(burstSeg.pauses[1].center - 2.95) < 0.06, "second pause center ~2.95");
+const anchoredText = "Hello there, my friend. How are you today?";
+const anchored = T.anchoredWordBoundaries(anchoredText, burstSeg);
+const segDur = burstSeg.end - burstSeg.start;
+const ratioAt = t => (t - burstSeg.start) / segDur;
+// Word after the comma ("my", index 2) starts when speech resumes (~1.7s);
+// word after the period ("How", index 4) starts at ~3.2s.
+assert.ok(Math.abs(anchored[2].start - ratioAt(1.7)) < 0.04, `my anchored ${anchored[2].start} vs ${ratioAt(1.7)}`);
+assert.ok(Math.abs(anchored[4].start - ratioAt(3.2)) < 0.04, `How anchored ${anchored[4].start} vs ${ratioAt(3.2)}`);
+for (let i = 1; i < anchored.length; i++) {
+  assert.ok(anchored[i].start >= anchored[i - 1].start && anchored[i].end > anchored[i].start, "anchored monotonic");
+  assert.strictEqual(anchored[i].start, anchored[i - 1].end, "anchored contiguous");
+}
+assert.strictEqual(anchored[0].start, 0);
+assert.strictEqual(anchored[anchored.length - 1].end, 1);
+// No pauses / no segment -> plain weighted fallback, unchanged.
+const plain = T.wordBoundaries(anchoredText);
+assert.deepStrictEqual(
+  T.anchoredWordBoundaries(anchoredText, { start: 0, end: 4, pauses: [] }).map(x => x.start),
+  plain.map(x => x.start)
+);
+assert.deepStrictEqual(
+  T.anchoredWordBoundaries(anchoredText, null).map(x => x.start),
+  plain.map(x => x.start)
+);
+
 console.log("timing tests passed");

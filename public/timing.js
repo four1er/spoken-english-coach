@@ -1,4 +1,4 @@
-// highlight-sync-v3: weighted word timing + silence-trim math.
+// highlight-sync-v4: weighted word timing + silence trim + pause anchoring.
 // Shared by the browser (window.SpokenTiming) and Node tests (require).
 // Gemini TTS gives no forced alignment, so sync = actual playback time
 // mapped onto the silence-trimmed speech segment with per-word weights.
@@ -119,7 +119,85 @@
     const start = Math.max(0, first * frameSec - (opts.padStartSec ?? 0.03));
     const end = Math.min(totalSec, (last + 1) * frameSec + (opts.padEndSec ?? 0.05));
     if (end - start < 0.1) return null;
-    return { start, end, duration: totalSec };
+    // Internal silence gaps (phrase pauses) for pause anchoring: runs of
+    // below-threshold frames strictly inside the speech segment.
+    const minPauseSec = opts.minPauseSec ?? 0.12;
+    const pauses = [];
+    let gapStart = -1;
+    for (let f = first; f <= last + 1; f++) {
+      const silent = f <= last && rms[f] <= threshold;
+      if (silent && gapStart < 0) gapStart = f;
+      if (!silent && gapStart >= 0) {
+        const pStart = gapStart * frameSec;
+        const pEnd = f * frameSec;
+        if (pEnd - pStart >= minPauseSec) {
+          pauses.push({ start: pStart, end: pEnd, center: (pStart + pEnd) / 2, duration: pEnd - pStart });
+        }
+        gapStart = -1;
+      }
+    }
+    return { start, end, duration: totalSec, pauses };
+  }
+
+  // Pause anchoring: snap phrase boundaries (punctuation, or the nearest
+  // word boundary when the text has none) to silence gaps actually
+  // detected in the audio, then distribute words inside each phrase by
+  // weight. Falls back to plain weighted boundaries when nothing matches.
+  function anchoredWordBoundaries(text, segment) {
+    const base = wordBoundaries(text);
+    if (!base.length || !segment || !(segment.end > segment.start)) return base;
+    const pauses = (segment.pauses || []).filter(p => p.end > segment.start && p.start < segment.end);
+    if (!pauses.length || base.length < 3) return base;
+    const segDur = segment.end - segment.start;
+    const ratioOf = t => Math.max(0, Math.min(1, (t - segment.start) / segDur));
+    // Candidate split points: word index i ends a phrase (next word i+1).
+    let candidates = base.filter(b => b.index < base.length - 1 && b.pause > 0).map(b => b.index);
+    const punctuated = candidates.length > 0;
+    if (!punctuated) candidates = base.slice(0, -1).map(b => b.index);
+    const expectedEnd = i => {
+      const b = base[i];
+      return b.start + (b.end - b.start) * (b.weight / b.span); // speech end, before trailing pause
+    };
+    const anchors = [{ word: 0, ratio: 0 }];
+    const usedPauses = new Set();
+    let lastRatio = 0;
+    for (const i of candidates) {
+      const expected = expectedEnd(i);
+      if (expected < 0.06 || expected > 0.94) continue;
+      let best = -1;
+      let bestDist = Infinity;
+      pauses.forEach((p, pi) => {
+        if (usedPauses.has(pi)) return;
+        if (!punctuated && p.duration < 0.15) return;
+        const dist = Math.abs(ratioOf(p.center) - expected);
+        if (dist < bestDist) { bestDist = dist; best = pi; }
+      });
+      const tolerance = punctuated ? 0.2 : 0.12;
+      if (best < 0 || bestDist > tolerance) continue;
+      const nextRatio = ratioOf(pauses[best].end);
+      if (nextRatio <= lastRatio + 0.02 || nextRatio >= 0.98) continue;
+      usedPauses.add(best);
+      anchors.push({ word: i + 1, ratio: nextRatio });
+      lastRatio = nextRatio;
+    }
+    if (anchors.length === 1) return base;
+    anchors.push({ word: base.length, ratio: 1 });
+    const out = base.map(b => ({ ...b }));
+    for (let a = 0; a < anchors.length - 1; a++) {
+      const from = anchors[a];
+      const to = anchors[a + 1];
+      const chunk = out.slice(from.word, to.word);
+      const totalSpan = chunk.reduce((sum, b) => sum + b.span, 0) || 1;
+      let acc = from.ratio;
+      for (const b of chunk) {
+        b.start = acc;
+        acc += (to.ratio - from.ratio) * (b.span / totalSpan);
+        b.end = acc;
+      }
+      if (chunk.length) chunk[chunk.length - 1].end = to.ratio;
+    }
+    out[out.length - 1].end = 1;
+    return out;
   }
 
   function segmentRatio(currentTime, segment, fallbackDuration) {
@@ -133,6 +211,6 @@
   return {
     cleanWord, syllableEstimate, pauseAfter, wordWeight, wordBoundaries,
     wordIndexAtRatio, ratioForWordIndex, wordIndexAtCharIndex,
-    estimateDuration, analyzeSpeechSegment, segmentRatio
+    estimateDuration, analyzeSpeechSegment, segmentRatio, anchoredWordBoundaries
   };
 });
