@@ -217,6 +217,13 @@ const server = http.createServer(async (req, res) => {
 
     if (p.startsWith("/api/")) return sendJson(res, 404, { error: "not_found" });
 
+    if (p === "/content-data.js") {
+      // Server mode flag; the static build writes its own content-data.js
+      // with __STATIC_MODE__=true and the embedded dialogue data.
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });
+      return res.end("window.__STATIC_MODE__=false;window.__CONTENT__=null;\n");
+    }
+
     // static files
     const rel = p === "/" ? "index.html" : p.slice(1);
     const filePath = path.join(__dirname, "public", rel);

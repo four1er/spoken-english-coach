@@ -1,0 +1,62 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Syntax check
+        run: |
+          node --check server.js
+          node --check content.js
+          node --check public/app.js
+          node --check scripts/build-static.js
+
+      - name: Build static site
+        run: node scripts/build-static.js
+
+      - name: Smoke check build output
+        run: |
+          test -f dist/index.html
+          test -f dist/content-data.js
+          test -f dist/app.js
+          grep -q "口语电台" dist/index.html
+          grep -q "__STATIC_MODE__=true" dist/content-data.js
+          # No key-like strings may ever ship in the static build.
+          if grep -rEq "AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}" dist/; then
+            echo "Key-like string found in dist/ — refusing to deploy."
+            exit 1
+          fi
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -107,7 +107,7 @@
 <div class="modal hidden" id="tedModal">
   <div class="modal-box">
     <div class="modal-head"><h2>TED 数据源</h2><button class="link-btn" data-close="tedModal">关闭</button></div>
-    <p class="note">TED 内容为 CC BY-NC-ND：本项目不打包、不抓取 TED 逐字稿。你可以从 TED 官网打开演讲，把自己取得的 transcript 粘贴到下面，导入后只存在本地 <code>data/</code>（已 gitignore），并显示 TED 出处与回链。仅限个人非商业学习。</p>
+    <p class="note">TED 内容为 CC BY-NC-ND：本项目不打包、不抓取 TED 逐字稿。你可以从 TED 官网打开演讲，把自己取得的 transcript 粘贴到下面，导入后只存在本地（静态版存浏览器 localStorage，本地服务端版存 gitignored 的 <code>data/</code>），并显示 TED 出处与回链。仅限个人非商业学习。</p>
     <div id="tedCatalog"></div>
     <h3>导入一篇 TED transcript</h3>
     <div class="form-grid">
@@ -130,10 +130,28 @@
     <label class="field">Gemini 声音
       <select id="voiceSelect"><option>Kore</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Aoede</option><option>Leda</option><option>Orus</option><option>Zephyr</option></select>
     </label>
-    <p class="note">API Key 只放在服务端环境变量 <code>GEMINI_API_KEY</code>（或本地 .env），不会出现在浏览器或仓库里。曾在聊天中粘贴过的 key 请先在 Google AI Studio 作废并重新生成。</p>
+    <div id="browserKeySettings">
+      <label class="field">Gemini API Key（静态版 / GitHub Pages）
+        <input id="geminiKeyInput" type="password" autocomplete="off" placeholder="粘贴你新生成的 key">
+      </label>
+      <label class="field">纠音模型
+        <input id="geminiModelInput" type="text" autocomplete="off" placeholder="gemini-flash-latest">
+      </label>
+      <label class="field">TTS 模型
+        <input id="geminiTtsModelInput" type="text" autocomplete="off" placeholder="gemini-2.5-flash-preview-tts">
+      </label>
+      <div>
+        <button class="action-btn primary" id="btnSaveKey">保存到本浏览器</button>
+        <button class="action-btn" id="btnClearKey">清除 key</button>
+        <span class="note" id="keyMsg"></span>
+      </div>
+      <p class="note">⚠️ 静态版没有后端：key 只保存在你这台设备的浏览器 localStorage 里，调用时直接发给 Google Gemini，不会进仓库或本站服务器。但任何能打开你浏览器的人都能看到它，请勿在公共电脑上保存；建议在 Google 后台把 key 限制为仅允许本站域名（HTTP referrer）使用。曾在聊天中粘贴过的 key 请先在 Google AI Studio 作废并重新生成，不要再用那把。</p>
+    </div>
+    <p class="note">本地服务端版则把 key 放在服务端环境变量 <code>GEMINI_API_KEY</code>（或本地 .env），不会出现在浏览器或仓库里。</p>
   </div>
 </div>
 
+<script src="content-data.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
