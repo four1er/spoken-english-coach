@@ -77,7 +77,7 @@
     <input type="range" id="progressBar" min="0" max="100" value="0" aria-label="进度">
     <span id="durationText">时长: 00:00</span>
   </div>
-  <div class="sentence-meta"><span id="sentenceMeta"></span><button class="link-btn" id="btnReplay">↻ 重播本句</button></div>
+  <div class="sentence-meta"><span id="sentenceMeta"></span><span class="tts-source" id="ttsSource">朗读来源：—</span><button class="link-btn" id="btnReplay">↻ 重播本句</button></div>
 
   <section class="shadow">
     <h2>跟读纠音</h2>
@@ -128,7 +128,7 @@
     <div class="modal-head"><h2>设置</h2><button class="link-btn" data-close="settingsModal">关闭</button></div>
     <p class="note" id="geminiStatus">正在检查 Gemini 配置…</p>
     <label class="field">Gemini 声音
-      <select id="voiceSelect"><option>Kore</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Aoede</option><option>Leda</option><option>Orus</option><option>Zephyr</option></select>
+      <select id="voiceSelect"><option>Sulafat</option><option>Aoede</option><option>Kore</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Leda</option><option>Orus</option><option>Zephyr</option><option>Achird</option><option>Sadaltager</option><option>Laomedeia</option></select>
     </label>
     <div id="browserKeySettings">
       <label class="field">Gemini API Key（静态版 / GitHub Pages）
@@ -138,7 +138,7 @@
         <input id="geminiModelInput" type="text" autocomplete="off" placeholder="gemini-flash-latest">
       </label>
       <label class="field">TTS 模型
-        <input id="geminiTtsModelInput" type="text" autocomplete="off" placeholder="gemini-2.5-flash-preview-tts">
+        <input id="geminiTtsModelInput" type="text" autocomplete="off" placeholder="gemini-3.8-flash-tts">
       </label>
       <div>
         <button class="action-btn primary" id="btnSaveKey">保存到本浏览器</button>

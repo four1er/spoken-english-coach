@@ -1,16 +1,37 @@
 "use strict";
 const $ = id => document.getElementById(id);
+// --- TTS quality defaults (tts-style-v2) ---
+const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
+const OLD_DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+const TTS_FALLBACK_MODELS = ["gemini-2.5-flash-tts", OLD_DEFAULT_TTS_MODEL];
+const TTS_STYLE = "clear, natural standard American English, relaxed conversational pace, natural intonation";
+const TTS_STYLE_VERSION = "tts-style-v2";
+// Migrate the old stored default model to the current flagship TTS model.
+let storedTtsModel = localStorage.getItem("geminiTtsModel") || "";
+if (storedTtsModel === OLD_DEFAULT_TTS_MODEL) {
+  storedTtsModel = DEFAULT_TTS_MODEL;
+  localStorage.setItem("geminiTtsModel", storedTtsModel);
+}
+// Voice: new storage key so the old Kore default becomes warm Sulafat,
+// while a non-Kore voice the user explicitly picked before is preserved.
+let storedVoice = localStorage.getItem("voiceV2") || "";
+if (!storedVoice) {
+  const legacyVoice = localStorage.getItem("voice") || "";
+  storedVoice = legacyVoice && legacyVoice !== "Kore" ? legacyVoice : "Sulafat";
+  localStorage.setItem("voiceV2", storedVoice);
+}
 const state = {
   dialogues: [], tedCatalog: [], filter: "All",
   dialogue: null, sentenceIdx: 0, playing: false, paused: false,
-  rate: 1.0, gap: true, highlight: true, voice: localStorage.getItem("voice") || "Kore",
+  rate: 1.0, gap: true, highlight: true, voice: storedVoice,
   progress: {}, vocab: [], geminiConfigured: false,
   audio: null, highlightTimer: null, gapTimer: null, startedAt: 0, estDuration: 0,
   recording: null, recBlob: null, recUrl: null, problemWords: new Set(), selectedWord: "",
   staticMode: Boolean(window.__STATIC_MODE__),
   geminiKey: localStorage.getItem("geminiKey") || "",
   geminiModel: localStorage.getItem("geminiModel") || "gemini-flash-latest",
-  geminiTtsModel: localStorage.getItem("geminiTtsModel") || "gemini-2.5-flash-preview-tts"
+  geminiTtsModel: storedTtsModel || DEFAULT_TTS_MODEL,
+  ttsCache: new Map(), ttsPrefetching: new Set(), ttsModelFailures: {}, playToken: 0
 };
 $("voiceSelect").value = state.voice;
 
@@ -105,6 +126,7 @@ function setPlayingUI(mode) { // playing | paused | idle
 }
 
 function stopPlayback() {
+  state.playToken += 1;
   state.playing = false; state.paused = false;
   clearInterval(state.highlightTimer); clearTimeout(state.gapTimer);
   if (state.audio) { state.audio.pause(); state.audio = null; }
@@ -149,14 +171,34 @@ function pcmToWavBlob(pcmBytes, sampleRate) {
   new Uint8Array(buffer, 44).set(pcmBytes);
   return new Blob([buffer], { type: "audio/wav" });
 }
-async function geminiTtsDirect(text) {
-  const data = await geminiDirect(state.geminiTtsModel, {
-    contents: [{ parts: [{ text }] }],
+function setTtsSource(text, isError) {
+  const el = $("ttsSource");
+  if (!el) return;
+  el.textContent = "朗读来源：" + text;
+  el.classList.toggle("tts-error", Boolean(isError));
+}
+function isStructuredTtsModel(model) {
+  // Gemini 3.8+ TTS: text is a verbatim transcript, delivery goes in
+  // speechMetadata.style. Older models take a style prefix in the text.
+  return /gemini-3\.8|gemini-[4-9]\./.test(String(model || ""));
+}
+function buildTtsPayload(model, text, voice) {
+  const part = isStructuredTtsModel(model)
+    ? { text, speechMetadata: { style: TTS_STYLE } }
+    : { text: `Say in clear, natural standard American English at a relaxed pace: ${text}` };
+  return {
+    contents: [{ role: "user", parts: [part] }],
     generationConfig: {
       responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: state.voice } } }
+      speechConfig: {
+        languageCode: "en-US",
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } }
+      }
     }
-  });
+  };
+}
+async function geminiTtsDirect(text, model) {
+  const data = await geminiDirect(model, buildTtsPayload(model, text, state.voice));
   const part = (data?.candidates?.[0]?.content?.parts || []).find(x => x.inlineData && x.inlineData.data);
   if (!part) throw new Error("Gemini TTS 未返回音频");
   const raw = Uint8Array.from(atob(part.inlineData.data), c => c.charCodeAt(0));
@@ -164,6 +206,63 @@ async function geminiTtsDirect(text) {
   if (/wav/i.test(mime)) return new Blob([raw], { type: "audio/wav" });
   const rateMatch = mime.match(/rate=(\d+)/);
   return pcmToWavBlob(raw, rateMatch ? Number(rateMatch[1]) : 24000);
+}
+function ttsCacheGet(key) { return state.ttsCache.get(key) || null; }
+function ttsCacheSet(key, blob) {
+  state.ttsCache.set(key, blob);
+  while (state.ttsCache.size > 60) state.ttsCache.delete(state.ttsCache.keys().next().value);
+}
+function ttsModelChain() {
+  return [...new Set([state.geminiTtsModel, ...TTS_FALLBACK_MODELS].filter(Boolean))];
+}
+// Static mode: try configured model, then fallbacks, skipping models that
+// already failed this session. Returns { blob, model } or throws last error.
+async function fetchGeminiAudioDirect(text) {
+  let lastError = null;
+  for (const model of ttsModelChain()) {
+    const cacheKey = [model, state.voice, TTS_STYLE_VERSION, text].join("|");
+    const cached = ttsCacheGet(cacheKey);
+    if (cached) return { blob: cached, model };
+    if (state.ttsModelFailures[model]) { lastError = new Error(state.ttsModelFailures[model]); continue; }
+    try {
+      const blob = await geminiTtsDirect(text, model);
+      ttsCacheSet(cacheKey, blob);
+      return { blob, model };
+    } catch (e) {
+      lastError = e;
+      state.ttsModelFailures[model] = e && e.message ? e.message : String(e);
+    }
+  }
+  throw lastError || new Error("Gemini TTS 不可用");
+}
+// Server mode: backend runs the same fallback chain and reports the model.
+async function fetchGeminiAudioServer(text) {
+  const cacheKey = ["server", state.voice, TTS_STYLE_VERSION, text].join("|");
+  const cached = ttsCacheGet(cacheKey);
+  if (cached) return cached;
+  const r = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, voice: state.voice }) });
+  if (r.ok && (r.headers.get("content-type") || "").includes("audio")) {
+    const result = { blob: await r.blob(), model: r.headers.get("x-tts-model") || state.geminiTtsModel };
+    ttsCacheSet(cacheKey, result);
+    return result;
+  }
+  const data = await r.json().catch(() => ({}));
+  throw new Error(data.message || `服务端 TTS HTTP ${r.status}`);
+}
+function prefetchNextSentence() {
+  // Only after a Gemini success (caller guarantees), so a broken key/model
+  // does not spam requests. Warms the in-memory cache for the next sentence.
+  if (!state.dialogue) return;
+  const next = state.dialogue.sentences[state.sentenceIdx + 1];
+  if (!next) return;
+  const guardKey = state.voice + "|" + next.en;
+  if (state.ttsPrefetching.has(guardKey)) return;
+  state.ttsPrefetching.add(guardKey);
+  const job = state.staticMode
+    ? (state.geminiKey ? fetchGeminiAudioDirect(next.en) : null)
+    : (state.geminiConfigured ? fetchGeminiAudioServer(next.en) : null);
+  if (job) job.catch(() => {}).finally(() => state.ttsPrefetching.delete(guardKey));
+  else state.ttsPrefetching.delete(guardKey);
 }
 const clampScore = v => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
 async function geminiEvaluateDirect(target, audioBase64, mimeType) {
@@ -196,40 +295,79 @@ async function playCurrent() {
   if (!state.dialogue) return;
   const sentence = state.dialogue.sentences[state.sentenceIdx];
   stopPlayback();
+  const token = state.playToken;
   state.playing = true; setPlayingUI("playing");
   // Gemini TTS: via backend in server mode, direct from browser (user's own
-  // key in localStorage) in static/Pages mode. Falls back to browser voice.
-  try {
-    let blob = null;
-    if (state.staticMode) {
-      if (state.geminiKey) blob = await geminiTtsDirect(sentence.en);
-    } else {
-      const r = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: sentence.en, voice: state.voice }) });
-      if (r.ok && (r.headers.get("content-type") || "").includes("audio")) blob = await r.blob();
-    }
-    if (blob && state.playing) {
+  // key in localStorage) in static/Pages mode, with a model fallback chain.
+  // Any degradation to the browser voice is shown, never silent.
+  const geminiAvailable = state.staticMode ? Boolean(state.geminiKey) : true;
+  if (geminiAvailable) {
+    try {
+      setTtsSource("Gemini 生成中…");
+      const { blob, model } = state.staticMode
+        ? await fetchGeminiAudioDirect(sentence.en)
+        : await fetchGeminiAudioServer(sentence.en);
+      if (!state.playing || token !== state.playToken) return;
       const audio = new Audio(URL.createObjectURL(blob));
+      audio.preservesPitch = true;
+      audio.webkitPreservesPitch = true;
       audio.playbackRate = state.rate;
       state.audio = audio;
+      setTtsSource(`Gemini · ${state.voice} · ${model}`);
       audio.onloadedmetadata = () => startHighlight(audio.duration / state.rate || state.estDuration);
       audio.onended = () => onSentenceEnded();
-      audio.onerror = () => speakWithBrowser(sentence.en);
+      audio.onerror = () => { if (token === state.playToken) speakWithBrowser(sentence.en, token, "音频播放失败"); };
       await audio.play();
+      prefetchNextSentence();
+      return;
+    } catch (e) {
+      if (!state.playing || token !== state.playToken) return;
+      const reason = e && e.message ? e.message : "Gemini TTS 失败";
+      speakWithBrowser(sentence.en, token, reason);
       return;
     }
-  } catch { /* fall through to browser voice */ }
-  if (state.playing) speakWithBrowser(sentence.en);
+  }
+  speakWithBrowser(sentence.en, token, state.staticMode ? "未填 Gemini key" : "");
 }
 
-function speakWithBrowser(text) {
-  if (!("speechSynthesis" in window)) { onSentenceEnded(); return; }
+function browserVoiceScore(v) {
+  const name = v.name || "";
+  let score = 0;
+  if (v.lang === "en-US") score += 40;
+  else if (/^en[-_]/.test(v.lang || "")) score += 10;
+  const preferred = ["Google US English", "Microsoft Aria", "Microsoft Jenny", "Microsoft Guy", "Microsoft Christopher", "Samantha", "Alex", "Daniel"];
+  preferred.forEach((p, i) => { if (name.includes(p)) score += 100 - i * 5; });
+  if (/natural|neural|premium|enhanced/i.test(name)) score += 25;
+  if (/espeak|festival|robot|compact|eloquence/i.test(name)) score -= 60;
+  if (v.localService) score += 2;
+  return score;
+}
+function pickBrowserVoice() {
+  const voices = speechSynthesis.getVoices().filter(v => v.lang && v.lang.startsWith("en"));
+  if (!voices.length) return null;
+  return voices.slice().sort((a, b) => browserVoiceScore(b) - browserVoiceScore(a))[0];
+}
+async function ensureBrowserVoices() {
+  if (!("speechSynthesis" in window)) return;
+  if (speechSynthesis.getVoices().length) return;
+  await new Promise(resolve => {
+    const done = () => { speechSynthesis.removeEventListener("voiceschanged", done); resolve(); };
+    speechSynthesis.addEventListener("voiceschanged", done);
+    setTimeout(done, 800);
+  });
+}
+
+async function speakWithBrowser(text, token, reason) {
+  if (!("speechSynthesis" in window)) { setTtsSource("浏览器不支持语音合成", true); onSentenceEnded(); return; }
+  await ensureBrowserVoices();
+  if (token !== undefined && (!state.playing || token !== state.playToken)) return;
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
-  u.lang = "en-US"; u.rate = state.rate;
-  const voices = speechSynthesis.getVoices().filter(v => v.lang && v.lang.startsWith("en"));
-  const us = voices.find(v => v.lang === "en-US") || voices[0];
-  if (us) u.voice = us;
-  const est = Math.max(1.6, wordsOf(text).length / (2.4 * state.rate));
+  u.lang = "en-US"; u.pitch = 1.0; u.rate = state.rate * 0.95;
+  const voice = pickBrowserVoice();
+  if (voice) u.voice = voice;
+  setTtsSource(`浏览器语音${voice ? " · " + voice.name : ""}${reason ? `（Gemini 未用上：${reason}）` : ""}`, Boolean(reason));
+  const est = Math.max(1.6, wordsOf(text).length / (2.4 * state.rate * 0.95));
   startHighlight(est);
   u.onboundary = e => {
     if (typeof e.charIndex === "number") {
@@ -328,13 +466,19 @@ $("rateUp").onclick = () => setRate(state.rate + 0.1);
 function setRate(r) {
   state.rate = Math.round(Math.max(0.5, Math.min(2, r)) * 10) / 10;
   $("rateLabel").textContent = `速率:${state.rate.toFixed(1)}x`;
-  if (state.audio) state.audio.playbackRate = state.rate;
+  if (state.audio) { state.audio.preservesPitch = true; state.audio.webkitPreservesPitch = true; state.audio.playbackRate = state.rate; }
 }
 
 // --- word popover / vocab ---
 $("wordClose").onclick = () => $("wordPop").classList.add("hidden");
-$("wordSpeak").onclick = () => {
-  if ("speechSynthesis" in window) { const u = new SpeechSynthesisUtterance(state.selectedWord); u.lang = "en-US"; u.rate = 0.85; speechSynthesis.speak(u); }
+$("wordSpeak").onclick = async () => {
+  if (!("speechSynthesis" in window)) return;
+  await ensureBrowserVoices();
+  const u = new SpeechSynthesisUtterance(state.selectedWord);
+  u.lang = "en-US"; u.pitch = 1.0; u.rate = 0.85;
+  const voice = pickBrowserVoice();
+  if (voice) u.voice = voice;
+  speechSynthesis.speak(u);
 };
 function saveVocabLocal() { localStorage.setItem("vocab", JSON.stringify(state.vocab)); }
 $("wordSave").onclick = async () => {
@@ -377,7 +521,7 @@ $("btnTed").onclick = () => $("tedModal").classList.remove("hidden");
 $("btnSettings").onclick = () => $("settingsModal").classList.remove("hidden");
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => $(b.dataset.close).classList.add("hidden"));
 document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", e => { if (e.target === m) m.classList.add("hidden"); }));
-$("voiceSelect").onchange = e => { state.voice = e.target.value; localStorage.setItem("voice", state.voice); };
+$("voiceSelect").onchange = e => { state.voice = e.target.value; localStorage.setItem("voiceV2", state.voice); };
 function refreshKeySettings() {
   $("geminiKeyInput").value = state.geminiKey;
   $("geminiModelInput").value = state.geminiModel;
@@ -391,7 +535,8 @@ function refreshKeySettings() {
 $("btnSaveKey").onclick = () => {
   state.geminiKey = $("geminiKeyInput").value.trim();
   state.geminiModel = $("geminiModelInput").value.trim() || "gemini-flash-latest";
-  state.geminiTtsModel = $("geminiTtsModelInput").value.trim() || "gemini-2.5-flash-preview-tts";
+  state.geminiTtsModel = $("geminiTtsModelInput").value.trim() || DEFAULT_TTS_MODEL;
+  state.ttsModelFailures = {};
   localStorage.setItem("geminiKey", state.geminiKey);
   localStorage.setItem("geminiModel", state.geminiModel);
   localStorage.setItem("geminiTtsModel", state.geminiTtsModel);
@@ -400,6 +545,7 @@ $("btnSaveKey").onclick = () => {
 };
 $("btnClearKey").onclick = () => {
   state.geminiKey = "";
+  state.ttsModelFailures = {};
   localStorage.removeItem("geminiKey");
   $("keyMsg").textContent = "已清除。";
   refreshKeySettings();

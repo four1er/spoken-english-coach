@@ -19,8 +19,12 @@ try {
 const PORT = Number(process.env.PORT || 4173);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
-const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
-const GEMINI_VOICE = process.env.GEMINI_VOICE || "Kore";
+const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
+const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL;
+const TTS_FALLBACK_MODELS = ["gemini-2.5-flash-tts", "gemini-2.5-flash-preview-tts"];
+const TTS_STYLE = "clear, natural standard American English, relaxed conversational pace, natural intonation";
+const TTS_STYLE_VERSION = "tts-style-v2";
+const GEMINI_VOICE = process.env.GEMINI_VOICE || "Sulafat";
 const DATA_DIR = path.join(__dirname, "data");
 const AUDIO_DIR = path.join(DATA_DIR, "audio-cache");
 const STORE_FILE = path.join(DATA_DIR, "store.json");
@@ -85,6 +89,27 @@ function pcmToWav(pcm, sampleRate = 24000) {
   return Buffer.concat([header, pcm]);
 }
 
+function isStructuredTtsModel(model) {
+  // Gemini 3.8+ TTS: verbatim transcript + speechMetadata.style.
+  // Older models take a style prefix in the text.
+  return /gemini-3\.8|gemini-[4-9]\./.test(String(model || ""));
+}
+function buildTtsPayload(model, text, voice) {
+  const part = isStructuredTtsModel(model)
+    ? { text, speechMetadata: { style: TTS_STYLE } }
+    : { text: `Say in clear, natural standard American English at a relaxed pace: ${text}` };
+  return {
+    contents: [{ role: "user", parts: [part] }],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        languageCode: "en-US",
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } }
+      }
+    }
+  };
+}
+
 function splitSentences(text) {
   const cleaned = String(text || "").replace(/\s+/g, " ").trim();
   if (!cleaned) return [];
@@ -96,7 +121,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   const p = url.pathname;
   try {
-    if (p === "/api/health") return sendJson(res, 200, { ok: true, geminiConfigured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, ttsModel: GEMINI_TTS_MODEL });
+    if (p === "/api/health") return sendJson(res, 200, { ok: true, geminiConfigured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, ttsModel: GEMINI_TTS_MODEL, voice: GEMINI_VOICE });
 
     if (p === "/api/dialogues" && req.method === "GET") {
       return sendJson(res, 200, { dialogues: [...dialogues, ...store.imported], tedCatalog });
@@ -153,28 +178,30 @@ const server = http.createServer(async (req, res) => {
       if (!text) return sendJson(res, 400, { error: "text_required" });
       if (!GEMINI_API_KEY) return sendJson(res, 503, { error: "no_key", fallback: "browser", message: "服务端未配置 GEMINI_API_KEY，前端将使用浏览器语音。" });
       const voice = cleanStr(b.voice, 40) || GEMINI_VOICE;
-      const hash = crypto.createHash("sha256").update(GEMINI_TTS_MODEL + "|" + voice + "|" + text).digest("hex");
-      const cacheFile = path.join(AUDIO_DIR, hash + ".wav");
-      if (fs.existsSync(cacheFile)) {
-        res.writeHead(200, { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400" });
-        return res.end(fs.readFileSync(cacheFile));
-      }
-      const data = await geminiGenerate(GEMINI_TTS_MODEL, {
-        contents: [{ parts: [{ text }] }],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
+      const models = [...new Set([GEMINI_TTS_MODEL, ...TTS_FALLBACK_MODELS].filter(Boolean))];
+      let lastError = null;
+      for (const model of models) {
+        const hash = crypto.createHash("sha256").update([model, voice, TTS_STYLE_VERSION, text].join("|")).digest("hex");
+        const cacheFile = path.join(AUDIO_DIR, hash + ".wav");
+        const headers = { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400", "X-TTS-Model": model, "X-TTS-Voice": voice };
+        if (fs.existsSync(cacheFile)) {
+          res.writeHead(200, headers);
+          return res.end(fs.readFileSync(cacheFile));
         }
-      });
-      const part = (data?.candidates?.[0]?.content?.parts || []).find(x => x.inlineData && x.inlineData.data);
-      if (!part) return sendJson(res, 502, { error: "no_audio", fallback: "browser", message: "Gemini TTS 未返回音频。" });
-      const raw = Buffer.from(part.inlineData.data, "base64");
-      const mime = part.inlineData.mimeType || "";
-      const rateMatch = mime.match(/rate=(\d+)/);
-      const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, rateMatch ? Number(rateMatch[1]) : 24000);
-      fs.writeFileSync(cacheFile, wav);
-      res.writeHead(200, { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400" });
-      return res.end(wav);
+        try {
+          const data = await geminiGenerate(model, buildTtsPayload(model, text, voice));
+          const part = (data?.candidates?.[0]?.content?.parts || []).find(x => x.inlineData && x.inlineData.data);
+          if (!part) throw new Error("Gemini TTS 未返回音频");
+          const raw = Buffer.from(part.inlineData.data, "base64");
+          const mime = part.inlineData.mimeType || "";
+          const rateMatch = mime.match(/rate=(\d+)/);
+          const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, rateMatch ? Number(rateMatch[1]) : 24000);
+          fs.writeFileSync(cacheFile, wav);
+          res.writeHead(200, headers);
+          return res.end(wav);
+        } catch (e) { lastError = e; }
+      }
+      return sendJson(res, 502, { error: "tts_failed", fallback: "browser", message: "Gemini TTS 失败：" + cleanStr(lastError && lastError.message, 240) });
     }
 
     if (p === "/api/evaluate" && req.method === "POST") {

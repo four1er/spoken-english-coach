@@ -11,8 +11,12 @@
 - **电台播放**：所有标签 / Easy / Medium / Hard 筛选，对话列表（橙色 D 编号徽标），
   当前句大号英文 + 绿色中文，逐词蓝色高亮，均衡器动画，上一句/下一句，进度条，
   速率 0.5x–2.0x（0.1 步进），7 秒句间跟读间隔开关，高亮开关，播完自动下一节。
-- **朗读声音**：配置 Gemini 后用 Gemini TTS（服务端版生成并缓存到本地 `data/audio-cache/`，静态版由浏览器直连 Gemini）；
-  未配置时自动用浏览器 `speechSynthesis` 美式发音。
+- **朗读声音**：配置 Gemini 后用 Gemini TTS（默认 `gemini-3.8-flash-tts` + 温暖音色
+  `Sulafat`，带自然美式口语 style 方向；服务端版生成并缓存到本地 `data/audio-cache/`，
+  静态版由浏览器直连 Gemini 并在内存缓存、预取下一句）。模型不可用时自动依次回退
+  `gemini-2.5-flash-tts`、`gemini-2.5-flash-preview-tts`，最后才用浏览器语音；
+  播放器下方会显示「朗读来源」，Gemini 没用上时会写明原因，不会静默降级。
+  未配置 key 时用浏览器 `speechSynthesis`，优先挑高质量 en-US 声音。
 - **跟读纠音**：麦克风录下当前句的跟读，可回放对比；点「AI 纠音」把录音发给服务端，
   Gemini 听音后返回总分/准确度/流利度/完整度、逐词问题（漏读/读错/发音/重音/连读）、
   中文纠正建议和重试练习，问题词在句子里标红。
@@ -46,8 +50,8 @@ node server.js         # 打开 http://localhost:4173
   永远不会发到浏览器，也不会进仓库（`.env` 已 gitignore，
   仓库里只有 `.env.example` 占位符）。
 - 可调参数：纠音模型默认 `gemini-flash-latest`、TTS 模型默认
-  `gemini-2.5-flash-preview-tts`（若账号不可用可换成账号支持的 TTS 模型）、
-  声音默认 `Kore`。服务端版用环境变量 `GEMINI_MODEL` / `GEMINI_TTS_MODEL` /
+  `gemini-3.8-flash-tts`（账号不可用时自动回退旧模型，也可手动换）、
+  声音默认 `Sulafat`（设置里还有 Aoede、Kore、Puck 等可选）。服务端版用环境变量 `GEMINI_MODEL` / `GEMINI_TTS_MODEL` /
   `GEMINI_VOICE` / `PORT`（默认 4173）；静态版在「设置」里改模型名。
 
 ## TED 内容与授权
@@ -74,7 +78,7 @@ TED 演讲内容为 **CC BY-NC-ND**：非商业、需署名、不得改编，逐
 生成静态版 `dist/`（对话数据由 `content.js` 在构建时内嵌）→ 冒烟检查
 （含密钥模式扫描，命中即拒绝部署）→ 部署到 GitHub Pages。
 
-注意：**仓库保持私有，但 Pages 站点本身是公开的**（任何人有链接都能打开）。
+注意：**仓库与 Pages 站点都是公开的**（任何人有链接都能打开；仓库不含 key 与个人数据）。
 站点不含任何 key 和个人数据：进度、生词、TED 导入、你填的 Gemini key
 都只存在你自己浏览器的 localStorage 里，换设备/清浏览器数据会丢。
 麦克风录音在 https 的 Pages 上可用。

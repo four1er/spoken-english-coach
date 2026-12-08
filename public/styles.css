@@ -54,7 +54,9 @@ select,input,textarea{font:inherit;border:1px solid #d1d5db;border-radius:12px;p
 .side-btn small{font-size:12px;color:#6b7280}.side-btn:disabled{opacity:.35;cursor:default}
 .progress-row{display:flex;gap:12px;align-items:center;margin-top:18px;font-size:13px;color:#4b5563;font-variant-numeric:tabular-nums}
 .progress-row input{flex:1;padding:0;accent-color:#f97316}
-.sentence-meta{display:flex;justify-content:space-between;margin-top:8px;color:#6b7280;font-size:13px}
+.sentence-meta{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;color:#6b7280;font-size:13px}
+.tts-source{color:#9a3412;font-weight:650}
+.tts-source.tts-error{color:#b91c1c}
 .link-btn{border:none;background:none;color:#ea580c;font-weight:700;cursor:pointer}
 .shadow{margin-top:22px;border-top:1px dashed #d6d3d1;padding-top:16px}
 .shadow h2{margin:0 0 4px;font-size:18px}.shadow-hint{color:#6b7280;font-size:13px;margin:0 0 12px}
