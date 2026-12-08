@@ -48,7 +48,7 @@ jobs:
           test -f dist/content-data.js
           test -f dist/app.js
           test -f dist/timing.js
-          grep -q "highlight-sync-v3" dist/app.js
+          grep -q "highlight-sync-v4" dist/app.js
           grep -q "口语电台" dist/index.html
           grep -q "__STATIC_MODE__=true" dist/content-data.js
           # No key-like strings may ever ship in the static build.
