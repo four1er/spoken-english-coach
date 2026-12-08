@@ -1,0 +1,77 @@
+# 口语电台 · Spoken Coach
+
+个人非商业英语口语练习网站：电台式单句播放 + 跟读录音 + AI 发音纠正。
+界面结构参考了 spokendavinci.com 的播放器布局（难度筛选、对话列表、单句中英字幕、
+逐词高亮、7 秒跟读间隔、调速、上下句），但名称、视觉素材与全部内置对话均为原创。
+
+**使用范围：纯个人学习、非商业、不收费。**
+
+## 功能
+
+- **电台播放**：所有标签 / Easy / Medium / Hard 筛选，对话列表（橙色 D 编号徽标），
+  当前句大号英文 + 绿色中文，逐词蓝色高亮，均衡器动画，上一句/下一句，进度条，
+  速率 0.5x–2.0x（0.1 步进），7 秒句间跟读间隔开关，高亮开关，播完自动下一节。
+- **朗读声音**：配置 Gemini 后用 Gemini TTS（服务端生成并缓存到本地 `data/audio-cache/`）；
+  未配置时自动用浏览器 `speechSynthesis` 美式发音。
+- **跟读纠音**：麦克风录下当前句的跟读，可回放对比；点「AI 纠音」把录音发给服务端，
+  Gemini 听音后返回总分/准确度/流利度/完整度、逐词问题（漏读/读错/发音/重音/连读）、
+  中文纠正建议和重试练习，问题词在句子里标红。
+  未配置 key 时可用浏览器语音识别做离线估算（只能看漏词错词，页面会明确标注）。
+- **进度与生词**：每篇对话的当前位置、已完成句、历次得分，以及点词存下的生词
+  （单词/音标/释义/原句/时间，可搜索删除），保存在本地 `data/store.json`（已 gitignore）。
+- **TED 数据源**：内置 TED 演讲目录（仅标题/演讲者/主题等元数据 + TED 官网链接）
+  和本地导入器，见下。
+
+## 快速开始
+
+需要 Node.js >= 18（零依赖，无需 `npm install`）。
+
+```bash
+cp .env.example .env   # 然后把新生成的 Gemini API Key 填进 .env
+node server.js         # 打开 http://localhost:4173
+```
+
+不填 key 也能跑：朗读走浏览器语音，纠音走离线估算。
+
+## ⚠️ 关于 API Key
+
+- 曾经在聊天里粘贴过的 key 视为已泄露：**请先去 Google AI Studio 把它作废，
+  重新生成一把新的**，再填进 `.env` 或部署平台的 secrets。
+- Key 只从服务端环境变量 `GEMINI_API_KEY` 读取，永远不会发到浏览器，
+  也不会进仓库（`.env` 已 gitignore，仓库里只有 `.env.example` 占位符）。
+- 可调环境变量：`GEMINI_MODEL`（纠音评估，默认 `gemini-flash-latest`）、
+  `GEMINI_TTS_MODEL`（朗读，默认 `gemini-2.5-flash-preview-tts`，若你的账号不可用
+  可换成账号支持的 TTS 模型）、`GEMINI_VOICE`（默认 `Kore`）、`PORT`（默认 4173）。
+
+## TED 内容与授权
+
+TED 演讲内容为 **CC BY-NC-ND**：非商业、需署名、不得改编，逐字稿应与原演讲配合使用。
+因此本仓库**不打包、不抓取任何 TED 逐字稿或音频**。用法是：
+
+1. 点右上角「TED 导入」，从目录里去 TED 官网打开演讲；
+2. 把你自己取得的 transcript 粘贴进导入框（可附中文译文，一行一句）；
+3. 导入内容只存本地 `data/`（已 gitignore，永不提交），播放时页面会显示
+   TED 出处与回链。仅限个人非商业学习使用。
+
+内置的 9 篇对话（Easy/Medium/Hard 各 3 篇，日常/面试/工作/科技等主题）为原创文本，
+开箱即用。
+
+## 部署说明
+
+这是一个带后端的自用应用：Gemini Key 必须藏在服务端，所以**不能只用 GitHub Pages**
+（纯静态托管藏不住 key）。可选：
+
+- 本地跑：`node server.js`，浏览器开 `http://localhost:4173`（录音可用）。
+- 云主机/容器：把仓库部署到任意能跑 Node 的地方（自己的 VPS、Cloud Run、Railway 等），
+  在平台 secrets 里设置 `GEMINI_API_KEY`。注意麦克风录音要求 https（或 localhost），
+  且 `data/` 在无状态平台上重启会丢——自用建议本地或带持久卷的机器。
+
+## 结构
+
+```
+server.js        零依赖 Node 服务端：静态文件、进度/生词/TED 导入存储、Gemini TTS 与纠音代理
+content.js       原创对话库 + TED 目录元数据（无逐字稿）
+public/          前端（index.html / styles.css / app.js），无构建步骤
+data/            本地数据与音频缓存（gitignore，不提交）
+.env.example     环境变量模板（占位符）
+```

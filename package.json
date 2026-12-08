@@ -1,0 +1,9 @@
+{
+  "name": "spoken-english-coach",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Personal noncommercial English speaking practice radio with shadowing and Gemini pronunciation feedback",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}

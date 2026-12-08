@@ -1,0 +1,237 @@
+// Spoken Coach — personal, noncommercial English speaking practice.
+// Zero-dependency Node server. GEMINI_API_KEY is read ONLY from the server
+// environment (or a local .env that is gitignored); it is never sent to the browser.
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const { dialogues, tedCatalog } = require("./content");
+
+// --- tiny .env loader (does not override real environment variables) ---
+try {
+  const envText = fs.readFileSync(path.join(__dirname, ".env"), "utf8");
+  for (const line of envText.split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+} catch { /* no .env is fine */ }
+
+const PORT = Number(process.env.PORT || 4173);
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
+const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
+const GEMINI_VOICE = process.env.GEMINI_VOICE || "Kore";
+const DATA_DIR = path.join(__dirname, "data");
+const AUDIO_DIR = path.join(DATA_DIR, "audio-cache");
+const STORE_FILE = path.join(DATA_DIR, "store.json");
+fs.mkdirSync(AUDIO_DIR, { recursive: true });
+
+function loadStore() {
+  try { return JSON.parse(fs.readFileSync(STORE_FILE, "utf8")); }
+  catch { return { progress: {}, vocab: [], imported: [] }; }
+}
+function saveStore(store) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2));
+}
+let store = loadStore();
+store.progress = store.progress || {}; store.vocab = store.vocab || []; store.imported = store.imported || [];
+
+const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".wav": "audio/wav", ".png": "image/png", ".ico": "image/x-icon" };
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(body);
+}
+function readBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on("data", c => { size += c.length; if (size > limitBytes) { reject(new Error("body_too_large")); req.destroy(); } else chunks.push(c); });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+async function readJson(req, limitBytes = 1024 * 1024) {
+  const text = await readBody(req, limitBytes);
+  return text ? JSON.parse(text) : {};
+}
+const clampScore = v => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+const cleanStr = (v, max = 500) => String(v == null ? "" : v).slice(0, max);
+
+async function geminiGenerate(model, payload) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-goog-api-key": GEMINI_API_KEY },
+    body: JSON.stringify(payload)
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = (data && data.error && data.error.message) || `Gemini HTTP ${r.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+function firstText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts.map(p => p.text || "").join("");
+}
+function pcmToWav(pcm, sampleRate = 24000) {
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0); header.writeUInt32LE(36 + pcm.length, 4); header.write("WAVE", 8);
+  header.write("fmt ", 12); header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24); header.writeUInt32LE(sampleRate * 2, 28); header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34);
+  header.write("data", 36); header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function splitSentences(text) {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const parts = cleaned.match(/[^.!?。！？]+[.!?。！？]+["')\]]*|[^.!?。！？]+$/g) || [];
+  return parts.map(s => s.trim()).filter(s => s.length > 1).slice(0, 400);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  const p = url.pathname;
+  try {
+    if (p === "/api/health") return sendJson(res, 200, { ok: true, geminiConfigured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, ttsModel: GEMINI_TTS_MODEL });
+
+    if (p === "/api/dialogues" && req.method === "GET") {
+      return sendJson(res, 200, { dialogues: [...dialogues, ...store.imported], tedCatalog });
+    }
+    if (p === "/api/progress" && req.method === "GET") return sendJson(res, 200, { progress: store.progress });
+    if (p === "/api/progress" && req.method === "PUT") {
+      const body = await readJson(req);
+      if (body && typeof body.progress === "object") { store.progress = body.progress; saveStore(store); }
+      return sendJson(res, 200, { ok: true });
+    }
+    if (p === "/api/vocab" && req.method === "GET") return sendJson(res, 200, { vocab: store.vocab });
+    if (p === "/api/vocab" && req.method === "POST") {
+      const b = await readJson(req);
+      const word = cleanStr(b.word, 80).trim().toLowerCase();
+      if (!word) return sendJson(res, 400, { error: "word_required" });
+      const existing = store.vocab.find(v => v.word === word);
+      if (existing) return sendJson(res, 200, { ok: true, vocab: store.vocab, duplicate: true });
+      store.vocab.unshift({ id: crypto.randomUUID(), word, phonetic: cleanStr(b.phonetic, 80), meaning: cleanStr(b.meaning, 200), sentence: cleanStr(b.sentence, 500), time: new Date().toISOString() });
+      saveStore(store);
+      return sendJson(res, 200, { ok: true, vocab: store.vocab });
+    }
+    if (p.startsWith("/api/vocab/") && req.method === "DELETE") {
+      const id = decodeURIComponent(p.slice("/api/vocab/".length));
+      store.vocab = store.vocab.filter(v => v.id !== id); saveStore(store);
+      return sendJson(res, 200, { ok: true, vocab: store.vocab });
+    }
+    if (p === "/api/import" && req.method === "POST") {
+      const b = await readJson(req, 2 * 1024 * 1024);
+      const en = splitSentences(b.enText);
+      if (!en.length) return sendJson(res, 400, { error: "no_sentences", message: "没有解析到英文句子，请粘贴 transcript 文本。" });
+      const zhLines = String(b.zhText || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const item = {
+        id: "imported-" + crypto.randomUUID().slice(0, 8),
+        level: ["Easy", "Medium", "Hard"].includes(b.level) ? b.level : "Medium",
+        title: cleanStr(b.title, 160) || "Imported TED Talk",
+        topic: cleanStr(b.topic, 80) || "TED",
+        source: "ted-import",
+        speaker: cleanStr(b.speaker, 120),
+        sourceUrl: /^https:\/\/(www\.)?ted\.com\//.test(b.sourceUrl || "") ? cleanStr(b.sourceUrl, 500) : "https://www.ted.com/talks",
+        sentences: en.map((s, i) => ({ en: s, zh: zhLines[i] || "" }))
+      };
+      store.imported.unshift(item); saveStore(store);
+      return sendJson(res, 200, { ok: true, dialogue: item, note: "Stored only in local gitignored data/." });
+    }
+    if (p.startsWith("/api/import/") && req.method === "DELETE") {
+      const id = decodeURIComponent(p.slice("/api/import/".length));
+      store.imported = store.imported.filter(d => d.id !== id); saveStore(store);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (p === "/api/tts" && req.method === "POST") {
+      const b = await readJson(req);
+      const text = cleanStr(b.text, 600).trim();
+      if (!text) return sendJson(res, 400, { error: "text_required" });
+      if (!GEMINI_API_KEY) return sendJson(res, 503, { error: "no_key", fallback: "browser", message: "服务端未配置 GEMINI_API_KEY，前端将使用浏览器语音。" });
+      const voice = cleanStr(b.voice, 40) || GEMINI_VOICE;
+      const hash = crypto.createHash("sha256").update(GEMINI_TTS_MODEL + "|" + voice + "|" + text).digest("hex");
+      const cacheFile = path.join(AUDIO_DIR, hash + ".wav");
+      if (fs.existsSync(cacheFile)) {
+        res.writeHead(200, { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400" });
+        return res.end(fs.readFileSync(cacheFile));
+      }
+      const data = await geminiGenerate(GEMINI_TTS_MODEL, {
+        contents: [{ parts: [{ text }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
+        }
+      });
+      const part = (data?.candidates?.[0]?.content?.parts || []).find(x => x.inlineData && x.inlineData.data);
+      if (!part) return sendJson(res, 502, { error: "no_audio", fallback: "browser", message: "Gemini TTS 未返回音频。" });
+      const raw = Buffer.from(part.inlineData.data, "base64");
+      const mime = part.inlineData.mimeType || "";
+      const rateMatch = mime.match(/rate=(\d+)/);
+      const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, rateMatch ? Number(rateMatch[1]) : 24000);
+      fs.writeFileSync(cacheFile, wav);
+      res.writeHead(200, { "Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400" });
+      return res.end(wav);
+    }
+
+    if (p === "/api/evaluate" && req.method === "POST") {
+      const b = await readJson(req, 12 * 1024 * 1024);
+      const target = cleanStr(b.target, 600).trim();
+      const audioBase64 = String(b.audioBase64 || "");
+      const mimeType = /^audio\/[a-z0-9.+-]+$/i.test(b.mimeType || "") ? b.mimeType : "audio/webm";
+      if (!target || !audioBase64) return sendJson(res, 400, { error: "target_and_audio_required" });
+      if (audioBase64.length > 10 * 1024 * 1024) return sendJson(res, 413, { error: "audio_too_large", message: "录音太长，请只读当前这一句。" });
+      if (!GEMINI_API_KEY) return sendJson(res, 503, { error: "no_key", fallback: "offline", message: "服务端未配置 GEMINI_API_KEY，可用离线估算。" });
+      const prompt = [
+        "You are a strict but encouraging American English pronunciation coach for a Chinese learner.",
+        `Target sentence: "${target}"`,
+        "Listen to the learner's recording. Return ONLY valid JSON with this exact shape:",
+        '{"transcript":"what you heard","overall":0-100,"accuracy":0-100,"fluency":0-100,"completeness":0-100,',
+        '"issues":[{"word":"target word","type":"missing|substituted|mispronounced|stress|linking","heard":"what it sounded like","hint":"IPA-ish hint plus short Chinese explanation"}],',
+        '"tips":["concrete correction tip in Chinese"],"drill":"one short retry drill in Chinese"}',
+        "Be specific about sounds (th, r/l, vowels, final consonants, word stress, linking). If the recording is silent or unintelligible, scores should be near 0 and say so in tips."
+      ].join("\n");
+      const data = await geminiGenerate(GEMINI_MODEL, {
+        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: audioBase64 } }] }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
+      });
+      let parsed;
+      try { parsed = JSON.parse(firstText(data)); }
+      catch { return sendJson(res, 502, { error: "bad_model_json", message: "模型返回格式异常，请重试。" }); }
+      const result = {
+        source: "gemini",
+        transcript: cleanStr(parsed.transcript, 600),
+        overall: clampScore(parsed.overall), accuracy: clampScore(parsed.accuracy),
+        fluency: clampScore(parsed.fluency), completeness: clampScore(parsed.completeness),
+        issues: Array.isArray(parsed.issues) ? parsed.issues.slice(0, 12).map(i => ({
+          word: cleanStr(i.word, 60), type: cleanStr(i.type, 30), heard: cleanStr(i.heard, 80), hint: cleanStr(i.hint, 240)
+        })) : [],
+        tips: Array.isArray(parsed.tips) ? parsed.tips.slice(0, 6).map(t => cleanStr(t, 300)) : [],
+        drill: cleanStr(parsed.drill, 300)
+      };
+      return sendJson(res, 200, result);
+    }
+
+    if (p.startsWith("/api/")) return sendJson(res, 404, { error: "not_found" });
+
+    // static files
+    const rel = p === "/" ? "index.html" : p.slice(1);
+    const filePath = path.join(__dirname, "public", rel);
+    if (!filePath.startsWith(path.join(__dirname, "public")) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); return res.end("Not found");
+    }
+    res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream" });
+    return res.end(fs.readFileSync(filePath));
+  } catch (err) {
+    const code = err.message === "body_too_large" ? 413 : 500;
+    return sendJson(res, code, { error: "server_error", message: cleanStr(err.message, 300) });
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`Spoken Coach running at http://localhost:${PORT}`);
+  console.log(`Gemini configured: ${Boolean(GEMINI_API_KEY)} (model=${GEMINI_MODEL}, tts=${GEMINI_TTS_MODEL})`);
+});
